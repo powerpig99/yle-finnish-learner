@@ -11,17 +11,19 @@
     "types": ["chrome"]
   },
   "include": [
+    "types.js",
     "database.js",
     "utils.js",
-    "background.js",
-    "types.js",
-    "contentscript.js",
+    "background.ts",
+    "contentscript.ts",
+    "content/**/*.ts",
+    "platforms/yle/yle-adapter.ts",
     "globals.d.ts",
-    "popup.js",
-    "extension-options-page/src/App.jsx"
+    "popup.js"
   ],
   "exclude": [
     "node_modules",
+    "dist",
     "extension-options-page"
   ]
 }
