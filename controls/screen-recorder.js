@@ -8,36 +8,64 @@
 
 const ScreenRecorder = {
   /**
-   * Recording state
+   * Recording state machine:
+   * phase: 'idle' -> 'requesting' -> 'recording' -> 'processing' -> 'idle'
    */
   _state: {
-    isRecording: false,
+    phase: 'idle',
+    sessionId: 0,
     mediaRecorder: null,
     mediaStream: null,
+    progressIntervalId: null,
     chunks: [],
     startTime: 0
   },
 
   /**
+   * Select a supported MediaRecorder MIME type for WebM with Opus audio.
+   * @returns {string}
+   * @private
+   */
+  _selectMimeType() {
+    const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm'
+    ];
+    if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
+      for (const candidate of candidates) {
+        if (MediaRecorder.isTypeSupported(candidate)) {
+          return candidate;
+        }
+      }
+      return '';
+    }
+    return candidates[0];
+  },
+
+  /**
    * Start screen recording
    * @param {Object} options
-   * @param {function} options.onProgress - Progress callback (currentTime, totalTime, percent, phase)
-   * @param {function} options.onComplete - Called when recording completes with Blob
-   * @param {function} options.onError - Called on error
-   * @param {number} options.expectedDuration - Expected duration in seconds (for progress calculation)
+   * @param {function} [options.onStarted] - Called when MediaRecorder actually begins capturing
+   * @param {function} [options.onProgress] - Progress callback (currentTime, totalTime, percent, phase)
+   * @param {function} [options.onComplete] - Called when recording completes with Blob
+   * @param {function} [options.onError] - Called on error
+   * @param {number} [options.expectedDuration] - Expected duration in seconds (for progress calculation)
    * @returns {Promise<void>}
    */
   async startRecording(options = {}) {
-    const { onProgress, onComplete, onError, expectedDuration } = options;
+    const { onStarted, onProgress, onComplete, onError, expectedDuration } = options;
 
-    // Reset state
-    this._state = {
-      isRecording: true,
-      mediaRecorder: null,
-      mediaStream: null,
-      chunks: [],
-      startTime: Date.now()
-    };
+    if (this._state.phase !== 'idle') {
+      return;
+    }
+
+    const sessionId = ++this._state.sessionId;
+    this._state.phase = 'requesting';
+    this._state.mediaRecorder = null;
+    this._state.mediaStream = null;
+    this._state.chunks = [];
+    this._state.startTime = 0;
 
     try {
       if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
@@ -58,6 +86,12 @@ const ScreenRecorder = {
         preferCurrentTab: true
       });
 
+      // If user cancelled via stopRecording() while the picker dialog was open, stop tracks immediately.
+      if (this._state.sessionId !== sessionId || this._state.phase !== 'requesting') {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+
       this._state.mediaStream = stream;
 
       // Check if we got audio
@@ -68,54 +102,94 @@ const ScreenRecorder = {
         );
       }
 
-      // Setup recorder
-      const mimeType = 'video/webm;codecs=vp9,opus';
-      const mediaRecorder = new MediaRecorder(stream, {
-        mimeType: mimeType,
+      // Setup recorder with supported MIME type
+      const mimeType = this._selectMimeType();
+      const recorderOptions = {
         videoBitsPerSecond: 2500000, // 2.5 Mbps for reasonable quality
         audioBitsPerSecond: 128000   // 128 kbps audio
-      });
+      };
+      if (mimeType) {
+        recorderOptions.mimeType = mimeType;
+      }
+      const mediaRecorder = new MediaRecorder(stream, recorderOptions);
 
       this._state.mediaRecorder = mediaRecorder;
       this._state.chunks = [];
 
       mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
+        if (this._state.sessionId === sessionId && e.data && e.data.size > 0) {
           this._state.chunks.push(e.data);
         }
       };
 
-      mediaRecorder.onstop = () => {
-        const blob = new Blob(this._state.chunks, { type: mimeType });
-        this._cleanup();
+      mediaRecorder.onstop = async () => {
+        if (this._state.sessionId !== sessionId) {
+          return;
+        }
+        const recordedChunks = this._state.chunks.slice();
+        const blob = new Blob(recordedChunks, { type: mimeType || mediaRecorder.mimeType || 'video/webm' });
+        this._cleanupCaptureResources();
+        this._state.phase = 'processing';
 
-        if (onComplete) onComplete(blob);
+        try {
+          if (onComplete) {
+            await onComplete(blob);
+          }
+        } catch (error) {
+          if (onError) {
+            onError(error);
+          }
+        } finally {
+          if (this._state.sessionId === sessionId) {
+            this._state.phase = 'idle';
+          }
+        }
       };
 
       mediaRecorder.onerror = (e) => {
+        if (this._state.sessionId !== sessionId) {
+          return;
+        }
         console.error('ScreenRecorder: MediaRecorder error:', e);
         this._cleanup();
-        if (onError) onError(new Error('Recording failed: ' + e.error?.message || 'Unknown error'));
-      };
-
-      // Handle stream ending (user stopped sharing)
-      stream.getVideoTracks()[0].onended = () => {
-        if (this._state.isRecording && this._state.mediaRecorder?.state === 'recording') {
-          this.stopRecording();
+        if (onError) {
+          onError(new Error('Recording failed: ' + (e.error?.message || 'Unknown error')));
         }
       };
+
+      // Handle stream ending (user stopped sharing from browser banner)
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          if (this._state.sessionId === sessionId &&
+              this._state.phase === 'recording' &&
+              this._state.mediaRecorder?.state === 'recording') {
+            this.stopRecording();
+          }
+        };
+      }
+
+      // Capture exact wall-clock and caller timeline timestamps right as recording starts
+      this._state.phase = 'recording';
+      this._state.startTime = Date.now();
+      if (onStarted) {
+        onStarted();
+      }
 
       // Start recording
       mediaRecorder.start(1000); // Collect data every second
 
       // Monitor progress
-      this._startProgressMonitor(expectedDuration, onProgress);
+      this._startProgressMonitor(sessionId, expectedDuration, onProgress);
 
     } catch (error) {
+      if (this._state.sessionId !== sessionId) {
+        return;
+      }
       this._cleanup();
 
       // Handle user cancellation
-      if (error.name === 'NotAllowedError') {
+      if (error && error.name === 'NotAllowedError') {
         if (onError) onError(new Error('Screen capture was cancelled or denied.'));
       } else {
         if (onError) onError(error);
@@ -124,39 +198,57 @@ const ScreenRecorder = {
   },
 
   /**
-   * Stop the current recording
-   * @returns {Promise<void>}
+   * Stop the current recording or cancel a pending screen-share permission prompt.
    */
   stopRecording() {
-    if (!this._state.isRecording) return;
+    if (this._state.phase === 'requesting') {
+      // Invalidate pending getDisplayMedia session so its stream is stopped immediately on resolve
+      this._state.sessionId += 1;
+      this._cleanup();
+      return;
+    }
+
+    if (this._state.phase !== 'recording') {
+      return;
+    }
 
     if (this._state.mediaRecorder && this._state.mediaRecorder.state === 'recording') {
       this._state.mediaRecorder.stop();
+    } else {
+      this._cleanup();
     }
-
-    this._state.isRecording = false;
   },
 
   /**
-   * Check if currently recording
+   * Check if currently requesting capture or actively recording
    * @returns {boolean}
    */
   isRecording() {
-    return this._state.isRecording;
+    return this._state.phase === 'requesting' || this._state.phase === 'recording';
+  },
+
+  /**
+   * Check if currently extracting/encoding recorded audio
+   * @returns {boolean}
+   */
+  isProcessing() {
+    return this._state.phase === 'processing';
   },
 
   /**
    * Start progress monitoring
+   * @param {number} sessionId
    * @param {number} expectedDuration
    * @param {function} onProgress
    * @private
    */
-  _startProgressMonitor(expectedDuration, onProgress) {
+  _startProgressMonitor(sessionId, expectedDuration, onProgress) {
+    this._clearProgressMonitor();
     if (!onProgress) return;
 
-    const interval = setInterval(() => {
-      if (!this._state.isRecording) {
-        clearInterval(interval);
+    this._state.progressIntervalId = setInterval(() => {
+      if (this._state.sessionId !== sessionId || this._state.phase !== 'recording') {
+        this._clearProgressMonitor();
         return;
       }
 
@@ -168,18 +260,37 @@ const ScreenRecorder = {
   },
 
   /**
-   * Cleanup resources
+   * Clear any active progress interval
    * @private
    */
-  _cleanup() {
-    // Stop all tracks
+  _clearProgressMonitor() {
+    if (this._state.progressIntervalId !== null) {
+      clearInterval(this._state.progressIntervalId);
+      this._state.progressIntervalId = null;
+    }
+  },
+
+  /**
+   * Release active capture resources (tracks, recorder, timer) without resetting post-processing phase
+   * @private
+   */
+  _cleanupCaptureResources() {
+    this._clearProgressMonitor();
     if (this._state.mediaStream) {
       this._state.mediaStream.getTracks().forEach(track => track.stop());
       this._state.mediaStream = null;
     }
-
     this._state.mediaRecorder = null;
-    this._state.isRecording = false;
+    this._state.chunks = [];
+  },
+
+  /**
+   * Full cleanup back to idle state
+   * @private
+   */
+  _cleanup() {
+    this._cleanupCaptureResources();
+    this._state.phase = 'idle';
   },
 
   /**
@@ -190,16 +301,17 @@ const ScreenRecorder = {
    * @param {function} callbacks.onProgress - Progress callback
    * @param {function} callbacks.onComplete - Called with MP3 blob
    * @param {function} callbacks.onError - Called on error
-   * @returns {Promise<Blob>}
+   * @returns {Promise<Blob|null>}
    */
   async extractSpeechAudio(videoBlob, speechSegments, callbacks = {}) {
     const { onProgress, onComplete, onError } = callbacks;
+    let audioContext = null;
 
     try {
       if (onProgress) onProgress(0, 100, 0, 'extracting');
 
       // Create audio context
-      const audioContext = new window.AudioContext();
+      audioContext = new window.AudioContext();
 
       // Decode video blob to audio
       const arrayBuffer = await videoBlob.arrayBuffer();
@@ -225,19 +337,26 @@ const ScreenRecorder = {
         throw new Error('MP3 encoder unavailable');
       }
 
-      const mp3Blob = await window.DSCAudioEncoder.encodeToMP3(finalBuffer, (percent) => {
-        if (onProgress) onProgress(0, 100, 60 + percent * 0.4, 'encoding');
+      const mp3Blob = await window.DSCAudioEncoder.encodeToMP3(finalBuffer, (ratio) => {
+        if (onProgress) onProgress(0, 100, 60 + ratio * 40, 'encoding');
       });
 
-      audioContext.close();
-
-      if (onComplete) onComplete(mp3Blob);
+      if (onComplete) {
+        await onComplete(mp3Blob);
+      }
       return mp3Blob;
 
     } catch (error) {
       console.error('ScreenRecorder: Audio extraction failed:', error);
-      if (onError) onError(error);
+      if (onError) {
+        onError(error);
+        return null;
+      }
       throw error;
+    } finally {
+      if (audioContext && typeof audioContext.close === 'function') {
+        audioContext.close().catch(() => {});
+      }
     }
   },
 
@@ -255,10 +374,15 @@ const ScreenRecorder = {
 
     // Calculate total samples needed
     let totalSamples = 0;
+    const clampedRanges = [];
     for (const seg of segments) {
-      const startSample = Math.floor(seg.startTime * sampleRate);
+      const startSample = Math.max(0, Math.floor(seg.startTime * sampleRate));
       const endSample = Math.min(Math.floor(seg.endTime * sampleRate), buffer.length);
-      totalSamples += Math.max(0, endSample - startSample);
+      const length = Math.max(0, endSample - startSample);
+      if (length > 0) {
+        clampedRanges.push({ startSample, endSample, length });
+        totalSamples += length;
+      }
     }
 
     if (totalSamples === 0) {
@@ -268,25 +392,14 @@ const ScreenRecorder = {
     // Create output buffer
     const outputBuffer = audioContext.createBuffer(channels, totalSamples, sampleRate);
 
-    // Copy segments
-    let outputOffset = 0;
-    for (const seg of segments) {
-      const startSample = Math.floor(seg.startTime * sampleRate);
-      const endSample = Math.min(Math.floor(seg.endTime * sampleRate), buffer.length);
-      const segmentLength = Math.max(0, endSample - startSample);
-
-      if (segmentLength > 0) {
-        for (let channel = 0; channel < channels; channel++) {
-          const inputData = buffer.getChannelData(channel);
-          const outputData = outputBuffer.getChannelData(channel);
-
-          for (let i = 0; i < segmentLength; i++) {
-            if (startSample + i < inputData.length && outputOffset + i < outputData.length) {
-              outputData[outputOffset + i] = inputData[startSample + i];
-            }
-          }
-        }
-        outputOffset += segmentLength;
+    // Copy segments via fast TypedArray.set
+    for (let channel = 0; channel < channels; channel++) {
+      const inputData = buffer.getChannelData(channel);
+      const outputData = outputBuffer.getChannelData(channel);
+      let outputOffset = 0;
+      for (const range of clampedRanges) {
+        outputData.set(inputData.subarray(range.startSample, range.endSample), outputOffset);
+        outputOffset += range.length;
       }
     }
 

@@ -14,6 +14,12 @@
   "content_scripts": [
     {
       "matches": ["https://areena.yle.fi/*"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "js": ["platforms/yle/yle-injected.js"]
+    },
+    {
+      "matches": ["https://areena.yle.fi/*"],
       "run_at": "document_end",
       "js": [
         "lib/mp3-encoder.js",
@@ -34,8 +40,7 @@
         "content/subtitle-dom.js",
         "content/ui-events.js",
         "contentscript.js",
-        "content/runtime-messages.js",
-        "inject.js"
+        "content/runtime-messages.js"
       ],
       "css": ["styles.css"]
     }
@@ -51,12 +56,6 @@
     "https://api.kimi.com/*"
   ],
   "permissions": ["storage", "downloads"],
-  "web_accessible_resources": [
-    {
-      "resources": ["platforms/yle/yle-injected.js"],
-      "matches": ["https://areena.yle.fi/*"]
-    }
-  ],
   "action": {
     "default_title": "YLE Finnish Learner",
     "default_popup": "popup.html",

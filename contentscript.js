@@ -42,7 +42,7 @@ async function initializeUnifiedControlPanel() {
         // Check initial captions state (YLE requires manual captions enable)
         const video = document.querySelector('video');
         const captionsEnabled = video
-            ? Array.from(video.textTracks).some(t => t.mode !== 'disabled')
+            ? Array.from(video.textTracks).some(t => t.mode !== 'disabled' && t.kind !== 'metadata' && t.kind !== 'chapters')
             : (fullSubtitles.length > 0 || !!detectedSourceLanguage);
         // Use detected source language if available, otherwise don't override
         const initOptions = {
@@ -67,12 +67,7 @@ async function initializeUnifiedControlPanel() {
             dualSubEnabled = state.dualSubEnabled;
             autoPauseEnabled = state.autoPauseEnabled;
             playbackSpeed = state.playbackSpeed;
-            if (captionsEnabled && state.extensionEnabled) {
-                // Show our overlay
-                const extensionOverlay = document.getElementById('dual-sub-overlay');
-                if (extensionOverlay) {
-                    extensionOverlay.style.display = 'flex';
-                }
+            if (state.extensionEnabled) {
                 const displayedSubtitlesWrapper = document.getElementById('displayed-subtitles-wrapper');
                 if (displayedSubtitlesWrapper) {
                     displayedSubtitlesWrapper.style.display = 'flex';
@@ -109,6 +104,8 @@ let currentMovieName = null;
  * Memory cached current database connection to write data to Index DB
  */
 let globalDatabaseInstance = null;
+/** @type {Promise<IDBDatabase> | null} */
+let _databaseReadyPromise = null;
 const SUBTITLE_CACHE_HYGIENE_MIGRATION_KEY = 'subtitleCacheHygieneMigrationV1';
 
 async function runOneTimeSubtitleCacheHygiene(db) {
@@ -131,13 +128,53 @@ async function runOneTimeSubtitleCacheHygiene(db) {
     }
 }
 
-openDatabase().then(async (db) => {
-    globalDatabaseInstance = db;
-    await runOneTimeSubtitleCacheHygiene(db);
-    cleanupOldMovieData(db).catch(error => { console.error("YleDualSubExtension: Error when cleaning old movie data: ", error); });
-}).catch((error) => {
-    console.error("YleDualSubExtension: Failed to established connection to indexDB: ", error);
-});
+/**
+ * Single authoritative IndexedDB opener for the content script.
+ * Ensures one shared connection and guarantees one-time cache hygiene completes
+ * before any read/write uses the database.
+ * @returns {Promise<IDBDatabase>}
+ */
+function getDatabase() {
+    if (globalDatabaseInstance) {
+        return Promise.resolve(globalDatabaseInstance);
+    }
+    if (!_databaseReadyPromise) {
+        _databaseReadyPromise = openDatabase().then(async (db) => {
+            db.onclose = () => {
+                if (globalDatabaseInstance === db) {
+                    globalDatabaseInstance = null;
+                    _databaseReadyPromise = null;
+                }
+            };
+            const prevVersionChange = db.onversionchange;
+            db.onversionchange = (event) => {
+                if (globalDatabaseInstance === db) {
+                    globalDatabaseInstance = null;
+                    _databaseReadyPromise = null;
+                }
+                if (typeof prevVersionChange === 'function') {
+                    prevVersionChange(event);
+                }
+                else {
+                    db.close();
+                }
+            };
+            await runOneTimeSubtitleCacheHygiene(db);
+            globalDatabaseInstance = db;
+            cleanupOldMovieData(db).catch(error => {
+                console.error("YleDualSubExtension: Error when cleaning old movie data: ", error);
+            });
+            return db;
+        }).catch((error) => {
+            _databaseReadyPromise = null;
+            console.error("YleDualSubExtension: Failed to establish connection to IndexedDB: ", error);
+            throw error;
+        });
+    }
+    return _databaseReadyPromise;
+}
+
+getDatabase().catch(() => {});
 // ==================================
 // END SECTION
 // ==================================
@@ -245,6 +282,19 @@ function getVideoTitle() {
 // =========================================
 // MAIN SECTION: OBSERVERS & EVENT LISTENERS
 // =========================================
+let _activeMovieCacheLoad = { generation: -1, promise: Promise.resolve() };
+
+async function waitForActiveMovieCacheLoad(expectedGeneration) {
+    if (_activeMovieCacheLoad.generation === expectedGeneration) {
+        try {
+            await _activeMovieCacheLoad.promise;
+        }
+        catch {
+            // Cache read failure should never block live translation.
+        }
+    }
+}
+
 /**
  * This function acts as a handler when new movie is played.
  * It will load that movie's subtitle from database and update metadata.
@@ -260,40 +310,63 @@ async function loadMovieCacheAndUpdateMetadata(movieName) {
     const expectedGeneration = typeof getCurrentTranslationSessionGeneration === 'function'
         ? getCurrentTranslationSessionGeneration()
         : null;
-    currentMovieName = nextMovieName;
-    const db = await openDatabase();
-    const subtitleRecords = await loadSubtitlesByMovieName(db, nextMovieName, targetLanguage);
-    if (typeof expectedGeneration === 'number' &&
-        typeof isCurrentTranslationSessionGeneration === 'function' &&
-        !isCurrentTranslationSessionGeneration(expectedGeneration)) {
-        return;
+    const loadPromise = (async () => {
+        if (typeof startSettingsBootstrap === 'function') {
+            await startSettingsBootstrap();
+        }
+        if (typeof expectedGeneration === 'number' &&
+            typeof isCurrentTranslationSessionGeneration === 'function' &&
+            !isCurrentTranslationSessionGeneration(expectedGeneration)) {
+            return;
+        }
+        const expectedTargetLanguage = targetLanguage;
+        currentMovieName = nextMovieName;
+        const db = typeof getDatabase === 'function'
+            ? await getDatabase()
+            : await openDatabase();
+        const subtitleRecords = await loadSubtitlesByMovieName(db, nextMovieName, expectedTargetLanguage);
+        if (typeof expectedGeneration === 'number' &&
+            typeof isCurrentTranslationSessionGeneration === 'function' &&
+            !isCurrentTranslationSessionGeneration(expectedGeneration)) {
+            return;
+        }
+        if (targetLanguage !== expectedTargetLanguage) {
+            return;
+        }
+        for (const subtitleRecord of subtitleRecords) {
+            const originalText = String(subtitleRecord.originalText || '').trim().replace(/\n/g, ' ');
+            if (!originalText) {
+                continue;
+            }
+            const key = toTranslationKey(originalText);
+            const translatedText = String(subtitleRecord.translatedText || '').trim().replace(/\n/g, ' ');
+            const hasTranslatableContent = hasTranslatableSubtitleContent(originalText);
+            if (hasTranslatableContent && toTranslationKey(translatedText) === toTranslationKey(originalText)) {
+                continue;
+            }
+            const resolvedText = hasTranslatableContent
+                ? translatedText
+                : originalText;
+            if (!resolvedText) {
+                continue;
+            }
+            subtitleState.set(key, {
+                status: 'success',
+                text: resolvedText,
+                generation: expectedGeneration,
+                updatedAt: Date.now(),
+            });
+            if (typeof dispatchTranslationStateChanged === 'function') {
+                dispatchTranslationStateChanged(key);
+            }
+        }
+        const lastAccessedDays = Math.floor(Date.now() / (1000 * 60 * 60 * 24));
+        await upsertMovieMetadata(db, nextMovieName, lastAccessedDays);
+    })();
+    if (typeof expectedGeneration === 'number' && typeof _activeMovieCacheLoad !== 'undefined') {
+        _activeMovieCacheLoad = { generation: expectedGeneration, promise: loadPromise };
     }
-    for (const subtitleRecord of subtitleRecords) {
-        const originalText = String(subtitleRecord.originalText || '').trim().replace(/\n/g, ' ');
-        if (!originalText) {
-            continue;
-        }
-        const key = toTranslationKey(originalText);
-        const translatedText = String(subtitleRecord.translatedText || '').trim().replace(/\n/g, ' ');
-        const hasTranslatableContent = hasTranslatableSubtitleContent(originalText);
-        if (hasTranslatableContent && toTranslationKey(translatedText) === toTranslationKey(originalText)) {
-            continue;
-        }
-        const resolvedText = hasTranslatableContent
-            ? translatedText
-            : originalText;
-        if (!resolvedText) {
-            continue;
-        }
-        subtitleState.set(key, {
-            status: 'success',
-            text: resolvedText,
-            generation: expectedGeneration,
-            updatedAt: Date.now(),
-        });
-    }
-    const lastAccessedDays = Math.floor(Date.now() / (1000 * 60 * 60 * 24));
-    await upsertMovieMetadata(db, nextMovieName, lastAccessedDays);
+    return loadPromise;
 }
 // Listen for batch translation events from yle-injected.js
 document.addEventListener("sendBatchTranslationEvent", (e) => {
@@ -310,12 +383,21 @@ document.addEventListener("sendBatchTranslationEvent", (e) => {
         console.error("DualSubExtension: Error in batch translation:", error);
     });
 });
-// Bootstrap panel mount for live-page injection where control bar already exists.
-if (document.querySelector('[class^="BottomControlBar__LeftControls"]')) {
-    addDualSubExtensionSection().catch((error) => {
-        console.error("YleDualSubExtension: Error adding dual sub extension section:", error);
-    });
+// Single authoritative startup bootstrap (runs after all content modules and listeners are loaded).
+function bootstrapContentScript() {
+    startSettingsBootstrap();
+    if (typeof bootstrapSubtitleDomIfReady === 'function') {
+        bootstrapSubtitleDomIfReady();
+    }
+    if (document.querySelector('[class^="BottomControlBar__LeftControls"]')) {
+        addDualSubExtensionSection().catch((error) => {
+            console.error("YleDualSubExtension: Error adding dual sub extension section:", error);
+        });
+    }
+    // Signal MAIN-world VTT interceptor to flush any batches captured before document_end.
+    document.dispatchEvent(new CustomEvent('dscContentReady'));
 }
+bootstrapContentScript();
 // ==================================
 // END UNIFIED CONTROL PANEL SECTION
 // ==================================

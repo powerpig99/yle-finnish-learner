@@ -17,14 +17,20 @@ let activeWordElement = null;
 const recentSubtitleLines = [];
 const MAX_RECENT_SUBTITLES = 10;
 /**
+ * Clear tracked subtitle lines when navigating to a new video/episode.
+ */
+function clearRecentSubtitleContext() {
+    recentSubtitleLines.length = 0;
+}
+/**
  * Tokenize text into words and non-word characters
  * @param {string} text - Text to tokenize
  * @returns {Array<{type: 'word' | 'separator', value: string}>} - Array of tokens
  */
 function tokenizeText(text) {
     const tokens = [];
-    // Match Finnish words (including umlauts) or non-word characters
-    const regex = /([a-zA-ZäöåÄÖÅ]+)|([^a-zA-ZäöåÄÖÅ]+)/g;
+    // Match Unicode words (Finnish umlauts, loanword accents, etc.) or non-word separators
+    const regex = /(\p{L}+)|([^\p{L}]+)/gu;
     let match;
     while ((match = regex.exec(text)) !== null) {
         if (match[1]) {
@@ -143,15 +149,17 @@ function handleWordClick(event) {
  * @param {{current: string, before: string[], after: string[]}} context - Subtitle context
  */
 async function showWordTooltip(word, wordElement, context) {
-    // Hide any existing tooltip
-    hideTooltip();
+    // Immediately remove any existing tooltip so its close timer cannot race with the new tooltip.
+    hideTooltip(true);
+    // Snapshot target language for the lifetime of this tooltip lookup.
+    const requestTargetLanguage = targetLanguage;
     // Mark word as active
     activeWordElement = wordElement;
     wordElement.classList.add("active");
     // Create tooltip with Wiktionary link placeholder
     // Use target language for Wiktionary subdomain.
-    const wiktLang = getWiktionaryLang(targetLanguage);
-    const sourceLangSection = detectedSourceLanguage ? `#${getWordLanguageName(detectedSourceLanguage.toUpperCase())}` : '';
+    const wiktLang = getWiktionaryLang(requestTargetLanguage);
+    const sourceLangSection = detectedSourceLanguage ? `#${encodeURIComponent(getLanguageName(detectedSourceLanguage.toUpperCase()))}` : '';
     const wiktionaryUrl = `https://${wiktLang}.wiktionary.org/wiki/${encodeURIComponent(word.toLowerCase())}${sourceLangSection}`;
     const tooltip = document.createElement("div");
     tooltip.className = "word-tooltip";
@@ -162,8 +170,12 @@ async function showWordTooltip(word, wordElement, context) {
     <div class="word-tooltip__actions" style="display: none;">
       <button type="button" class="word-tooltip__btn word-tooltip__ask-ai">Ask AI</button>
     </div>
-    <a class="word-tooltip__link" href="${wiktionaryUrl}" target="_blank" rel="noopener">View on Wiktionary →</a>
+    <a class="word-tooltip__link" target="_blank" rel="noopener noreferrer">View on Wiktionary →</a>
   `;
+    const linkEl = tooltip.querySelector(".word-tooltip__link");
+    if (linkEl) {
+        linkEl.href = wiktionaryUrl;
+    }
     // In fullscreen mode, append to the fullscreen element; otherwise append to body
     const fullscreenElement = document.fullscreenElement;
     const tooltipContainer = fullscreenElement || document.body;
@@ -173,7 +185,9 @@ async function showWordTooltip(word, wordElement, context) {
     positionTooltip(tooltip, wordElement);
     // Make tooltip visible
     requestAnimationFrame(() => {
-        tooltip.classList.add("visible");
+        if (activeTooltip === tooltip) {
+            tooltip.classList.add("visible");
+        }
     });
     // Set up "Ask AI" button handler
     const askAiBtn = tooltip.querySelector(".word-tooltip__ask-ai");
@@ -198,24 +212,24 @@ async function showWordTooltip(word, wordElement, context) {
         const actionsEl = tooltip.querySelector(".word-tooltip__actions");
         if (!translationEl || !sourceEl || !actionsEl)
             return;
+        const aiTargetLanguage = targetLanguage;
         // Show loading state
         translationEl.textContent = "Asking AI...";
+        translationEl.classList.remove("word-tooltip__error");
         translationEl.classList.add("word-tooltip__loading");
         actionsEl.style.display = "none";
         try {
-            const llmResult = await translateWordWithLLM(word, context);
-            if (activeTooltip === tooltip) {
+            const llmResult = await translateWordWithLLM(word, context, aiTargetLanguage);
+            // Update cache using the exact target language sent in the request
+            const normalizedWord = word.toLowerCase().trim();
+            const cacheKey = `${normalizedWord}:${aiTargetLanguage}`;
+            wordTranslationCache.set(cacheKey, llmResult);
+            persistWordTranslation(normalizedWord, aiTargetLanguage, llmResult, 'llm');
+            if (activeTooltip === tooltip && targetLanguage === aiTargetLanguage) {
                 translationEl.classList.remove("word-tooltip__loading");
                 translationEl.textContent = llmResult;
                 sourceEl.textContent = '(AI translation with context)';
                 sourceEl.style.cssText = 'font-size: 10px; color: #9ca3af; margin-top: 4px;';
-                // Update cache with AI translation
-                const cacheKey = `${word.toLowerCase().trim()}:${targetLanguage}`;
-                wordTranslationCache.set(cacheKey, llmResult);
-                if (globalDatabaseInstance) {
-                    saveWordTranslation(globalDatabaseInstance, word.toLowerCase().trim(), targetLanguage, llmResult, 'llm')
-                        .catch(err => console.warn("YleDualSubExtension: Error caching AI word translation:", err));
-                }
             }
         }
         catch (error) {
@@ -228,8 +242,8 @@ async function showWordTooltip(word, wordElement, context) {
     });
     // Get translation (Wiktionary first, then LLM fallback with context)
     try {
-        const result = await translateWord(word, context);
-        if (activeTooltip === tooltip) {
+        const result = await translateWord(word, context, requestTargetLanguage);
+        if (activeTooltip === tooltip && targetLanguage === requestTargetLanguage) {
             const translationEl = tooltip.querySelector(".word-tooltip__translation");
             const sourceEl = tooltip.querySelector(".word-tooltip__source");
             const actionsEl = tooltip.querySelector(".word-tooltip__actions");
@@ -241,7 +255,6 @@ async function showWordTooltip(word, wordElement, context) {
                 sourceEl.textContent = '(AI translation with context)';
                 sourceEl.style.cssText = 'font-size: 10px; color: #9ca3af; margin-top: 4px;';
                 // Hide Wiktionary link since the word wasn't found there
-                const linkEl = tooltip.querySelector(".word-tooltip__link");
                 if (linkEl) {
                     linkEl.style.display = 'none';
                 }
@@ -293,17 +306,23 @@ function positionTooltip(tooltip, wordElement) {
     tooltip.style.left = `${left}px`;
 }
 /**
- * Hide the active tooltip
+ * Hide the active tooltip.
+ * Captures the closing element locally so a newly opened tooltip is never destroyed by an old fade-out timer.
+ * @param {boolean} [immediate=false] - Remove immediately without fade delay
  */
-function hideTooltip() {
+function hideTooltip(immediate = false) {
     if (activeTooltip) {
-        activeTooltip.classList.remove("visible");
-        setTimeout(() => {
-            if (activeTooltip) {
-                activeTooltip.remove();
-                activeTooltip = null;
-            }
-        }, 200);
+        const tooltipToRemove = activeTooltip;
+        activeTooltip = null;
+        tooltipToRemove.classList.remove("visible");
+        if (immediate) {
+            tooltipToRemove.remove();
+        }
+        else {
+            setTimeout(() => {
+                tooltipToRemove.remove();
+            }, 200);
+        }
     }
     if (activeWordElement) {
         activeWordElement.classList.remove("active");
@@ -346,20 +365,33 @@ function isInvalidCachedTranslation(translation) {
     ];
     return badPatterns.some(pattern => lowerTranslation.includes(pattern));
 }
+function persistWordTranslation(normalizedWord, requestTargetLanguage, translation, source) {
+    if (globalDatabaseInstance) {
+        saveWordTranslation(globalDatabaseInstance, normalizedWord, requestTargetLanguage, translation, source)
+            .catch(err => console.warn("YleDualSubExtension: Error caching word translation:", err));
+        return;
+    }
+    if (typeof getDatabase === 'function') {
+        getDatabase()
+            .then((db) => saveWordTranslation(db, normalizedWord, requestTargetLanguage, translation, source))
+            .catch(err => console.warn("YleDualSubExtension: Error caching word translation:", err));
+    }
+}
 /**
  * Translate a single word using Wiktionary, with LLM fallback using context
  * @param {string} word - The word to translate
  * @param {{current: string, before: string[], after: string[]}} context - Subtitle context
+ * @param {string} [requestTargetLanguage] - Snapshotted target language code
  * @returns {Promise<{translation: string, wiktionaryUrl: string, source: string}>} - The translation, URL, and source
  */
-async function translateWord(word, context) {
+async function translateWord(word, context, requestTargetLanguage = targetLanguage) {
     const normalizedWord = word.toLowerCase().trim();
-    // Use target language for Wiktionary subdomain.
-    const wiktLang = getWiktionaryLang(targetLanguage);
-    const sourceLangSection = detectedSourceLanguage ? `#${getWordLanguageName(detectedSourceLanguage.toUpperCase())}` : '';
+    // Use snapshotted target language for Wiktionary subdomain and caching.
+    const wiktLang = getWiktionaryLang(requestTargetLanguage);
+    const sourceLangSection = detectedSourceLanguage ? `#${encodeURIComponent(getLanguageName(detectedSourceLanguage.toUpperCase()))}` : '';
     const wiktionaryUrl = `https://${wiktLang}.wiktionary.org/wiki/${encodeURIComponent(normalizedWord)}${sourceLangSection}`;
     // Check in-memory cache first
-    const cacheKey = `${normalizedWord}:${targetLanguage}`;
+    const cacheKey = `${normalizedWord}:${requestTargetLanguage}`;
     if (wordTranslationCache.has(cacheKey)) {
         const cached = wordTranslationCache.get(cacheKey);
         if (cached && !isInvalidCachedTranslation(cached)) {
@@ -369,47 +401,36 @@ async function translateWord(word, context) {
         wordTranslationCache.delete(cacheKey);
     }
     // Check IndexedDB cache
-    if (globalDatabaseInstance) {
-        try {
-            const cached = await getWordTranslation(globalDatabaseInstance, normalizedWord, targetLanguage);
+    try {
+        const db = globalDatabaseInstance || (typeof getDatabase === 'function' ? await getDatabase() : null);
+        if (db) {
+            const cached = await getWordTranslation(db, normalizedWord, requestTargetLanguage);
             if (cached && !isInvalidCachedTranslation(cached.translation)) {
                 wordTranslationCache.set(cacheKey, cached.translation);
                 return { translation: cached.translation, wiktionaryUrl, source: cached.source };
             }
         }
-        catch (error) {
-            console.warn("YleDualSubExtension: Error reading word translation from cache:", error);
-        }
+    }
+    catch (error) {
+        console.warn("YleDualSubExtension: Error reading word translation from cache:", error);
     }
     // Try Wiktionary first
     try {
-        const translation = await fetchWiktionaryDefinition(normalizedWord);
-        // Cache the translation
+        const translation = await fetchWiktionaryDefinition(normalizedWord, requestTargetLanguage);
+        // Cache the translation under the exact requested target language
         wordTranslationCache.set(cacheKey, translation);
-        if (globalDatabaseInstance) {
-            saveWordTranslation(globalDatabaseInstance, normalizedWord, targetLanguage, translation, 'wiktionary')
-                .catch(err => console.warn("YleDualSubExtension: Error caching word translation:", err));
-        }
-        else {
-            console.warn('YleDualSubExtension: No database instance, cannot cache word:', normalizedWord);
-        }
+        persistWordTranslation(normalizedWord, requestTargetLanguage, translation, 'wiktionary');
         return { translation, wiktionaryUrl, source: 'wiktionary' };
     }
     catch (wiktionaryError) {
         // Fallback to LLM with subtitle context
         try {
-            const rawTranslation = await translateWordWithLLM(word, context);
+            const rawTranslation = await translateWordWithLLM(word, context, requestTargetLanguage);
             // Clean the translation (remove extra whitespace, newlines)
             const translation = rawTranslation.trim().replace(/\s+/g, ' ');
-            // Cache the translation (LLM translations are generally reliable)
+            // Cache the translation under the exact requested target language
             wordTranslationCache.set(cacheKey, translation);
-            if (globalDatabaseInstance) {
-                saveWordTranslation(globalDatabaseInstance, normalizedWord, targetLanguage, translation, 'llm')
-                    .catch(err => console.warn("YleDualSubExtension: Error caching word translation:", err));
-            }
-            else {
-                console.warn('YleDualSubExtension: No database instance, cannot cache LLM word:', normalizedWord);
-            }
+            persistWordTranslation(normalizedWord, requestTargetLanguage, translation, 'llm');
             return { translation, wiktionaryUrl, source: 'llm' };
         }
         catch (llmError) {
@@ -426,9 +447,10 @@ async function translateWord(word, context) {
  * Translate a word using LLM with subtitle context
  * @param {string} word - The word to translate
  * @param {{current: string, before: string[], after: string[]}} context - Subtitle context
+ * @param {string} [requestTargetLanguage] - Snapshotted target language code
  * @returns {Promise<string>} - The translation
  */
-async function translateWordWithLLM(word, context) {
+async function translateWordWithLLM(word, context, requestTargetLanguage = targetLanguage) {
     // Build context string
     let contextText = '';
     if (context.before.length > 0) {
@@ -439,63 +461,46 @@ async function translateWordWithLLM(word, context) {
     if (context.after.length > 0) {
         contextText += '\nFollowing lines:\n' + context.after.map(s => `  "${s}"`).join('\n');
     }
-    const langName = getWordLanguageName(targetLanguage);
-    try {
-        const response = await safeSendMessage({
-            action: 'translateWordWithContext',
-            data: {
-                word,
-                context: contextText,
-                targetLanguage,
-                langName,
-                sourceLanguage: detectedSourceLanguage
-            }
-        });
-        if (response === null) {
-            throw new Error('Extension context invalidated');
-        }
-        if (response && response[0]) {
-            return response[1];
-        }
-        else {
-            throw new Error(response ? response[1] : 'LLM translation failed');
-        }
-    }
-    catch (error) {
-        throw error;
-    }
-}
-/**
- * Get human-readable language name (duplicated from background.js for use in content script)
- * @param {string} langCode
- * @returns {string}
- */
-function getWordLanguageName(langCode) {
-    const languages = {
-        'EN-US': 'English', 'EN-GB': 'English', 'DE': 'German', 'FR': 'French',
-        'ES': 'Spanish', 'IT': 'Italian', 'NL': 'Dutch', 'PL': 'Polish',
-        'PT-PT': 'Portuguese', 'PT-BR': 'Brazilian Portuguese', 'RU': 'Russian',
-        'JA': 'Japanese', 'ZH': 'Chinese', 'KO': 'Korean', 'VI': 'Vietnamese',
-        'SV': 'Swedish', 'DA': 'Danish', 'NO': 'Norwegian', 'FI': 'Finnish',
+    const langName = getLanguageName(requestTargetLanguage);
+    const payload = {
+        word,
+        context: contextText,
+        targetLanguage: requestTargetLanguage,
+        langName,
+        sourceLanguage: detectedSourceLanguage
     };
-    return languages[langCode] || langCode;
+    const response = typeof fetchWordTranslationWithContext === 'function'
+        ? await fetchWordTranslationWithContext(payload)
+        : await safeSendMessage({ action: 'translateWordWithContext', data: payload });
+    if (response === null) {
+        throw new Error('Extension context invalidated');
+    }
+    if (response && response[0]) {
+        return response[1];
+    }
+    throw new Error(response ? response[1] : 'LLM translation failed');
 }
+const WIKTIONARY_FETCH_TIMEOUT_MS = 10000;
 /**
  * Fetch word definition from Wiktionary API
  * Uses target language for Wiktionary subdomain, looks for source language entry
  * @param {string} word - Word to look up (in source language)
+ * @param {string} [requestTargetLanguage] - Snapshotted target language code
  * @returns {Promise<string>} - The definition/translation
  */
-async function fetchWiktionaryDefinition(word) {
+async function fetchWiktionaryDefinition(word, requestTargetLanguage = targetLanguage) {
     // Use target language for Wiktionary API (definitions will be in target language)
     // Falls back to English if target language is unsupported.
-    const wiktLang = getWiktionaryLang(targetLanguage);
+    const wiktLang = getWiktionaryLang(requestTargetLanguage);
     const apiUrl = `https://${wiktLang}.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(word)}`;
     // Determine source language code for looking up entries
     // Use detectedSourceLanguage if available, otherwise default to 'fi' (Finnish)
     const sourceLangCode = detectedSourceLanguage ? normalizeLanguageCode(detectedSourceLanguage) : 'fi';
     try {
-        const response = await fetch(apiUrl, {
+        const fetchFn = typeof fetchWithTimeout === 'function'
+            ? (url, opts) => fetchWithTimeout(url, opts, WIKTIONARY_FETCH_TIMEOUT_MS)
+            : fetch;
+        const response = await fetchFn(apiUrl, {
             headers: { 'Accept': 'application/json' }
         });
         if (response.status === 404) {
@@ -528,10 +533,10 @@ async function fetchWiktionaryDefinition(word) {
                 return definitions.join('; ');
             }
         }
-        throw new Error(`No ${getWordLanguageName(sourceLangCode.toUpperCase())} definition found`);
+        throw new Error(`No ${getLanguageName(sourceLangCode.toUpperCase())} definition found`);
     }
     catch (error) {
-        const message = error.message;
+        const message = error.message || '';
         if (message.includes('Wiktionary') || message.includes('not found') || message.includes('definition')) {
             throw error;
         }
@@ -541,7 +546,7 @@ async function fetchWiktionaryDefinition(word) {
 // Hide tooltip when clicking elsewhere (use capture phase to catch events before they're stopped)
 document.addEventListener("click", (e) => {
     const target = e.target;
-    if (!target)
+    if (!(target instanceof Element))
         return;
     // Don't hide if clicking on a word (will show new tooltip for that word)
     if (target.closest('.word-item')) {

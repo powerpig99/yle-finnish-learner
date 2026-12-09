@@ -189,11 +189,9 @@ class ControlPanel {
           <input type="checkbox" id="dsc-dual-sub-checkbox" ${dualSubEnabled ? 'checked' : ''}>
           <span class="dsc-switch-knob"></span>
         </label>
-        ${showWarning ? `
-          <span class="dsc-warning" id="dsc-warning" title="Translation provider not configured">
-            <span class="dsc-warning-icon">!</span>
-          </span>
-        ` : ''}
+        <span class="dsc-warning" id="dsc-warning" style="display: ${showWarning ? 'inline-flex' : 'none'}" title="${this.state.warningMessage || 'Translation provider not configured'}">
+          <span class="dsc-warning-icon">!</span>
+        </span>
       </div>
 
       <span class="dsc-separator"></span>
@@ -376,7 +374,9 @@ class ControlPanel {
    * Setup keyboard handler
    */
   _setupKeyboard() {
-    const config = ControlKeyboard.getDefaultConfig();
+    const config = Object.assign(ControlKeyboard.getDefaultConfig(), {
+      enabled: !!this.state.extensionEnabled
+    });
 
     this.keyboard = new ControlKeyboard({
       config: config,
@@ -492,9 +492,10 @@ class ControlPanel {
       this._elements.speedSelect.value = this.state.playbackSpeed.toString();
     }
 
-    // Sync warning visibility
+    // Sync warning visibility and tooltip message
     if (this._elements.warning) {
       this._elements.warning.style.display = this.state.showWarning ? 'inline-flex' : 'none';
+      this._elements.warning.title = this.state.warningMessage || 'Translation provider not configured';
     }
   }
   /**
@@ -502,6 +503,10 @@ class ControlPanel {
    * Features are only disabled when extension is OFF
    */
   _updateFeaturesDisabledState() {
+    if (this.keyboard) {
+      this.keyboard.config.enabled = !!this.state.extensionEnabled;
+    }
+
     if (!this._elements.featuresContainer) return;
 
     const shouldDisable = !this.state.extensionEnabled;
@@ -535,7 +540,11 @@ class ControlPanel {
     }
     // Check if element is still in the DOM
     if (!this.element.isConnected) {
-      // Element was removed externally, update our state
+      // Element was removed externally; detach global keyboard listeners too.
+      if (this.keyboard) {
+        this.keyboard.detach();
+        this.keyboard = null;
+      }
       this._mounted = false;
       this.element = null;
       this._elements = {};

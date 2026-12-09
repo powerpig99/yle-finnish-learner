@@ -58,9 +58,18 @@ cd "$ROOT_DIR"
 if command -v lsof >/dev/null 2>&1 && lsof -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
   echo "Using existing HTTP server on port ${PORT}"
 else
-  python -m http.server "$PORT" >/dev/null 2>&1 &
+  PYTHON_BIN="$(command -v python3 || command -v python || true)"
+  if [[ -z "$PYTHON_BIN" ]]; then
+    echo "ERROR: python3 (or python) is required to serve the benchmark" >&2
+    exit 1
+  fi
+  "$PYTHON_BIN" -m http.server "$PORT" >/dev/null 2>&1 &
   SERVER_PID=$!
   sleep 1
+  if ! ps -p "$SERVER_PID" >/dev/null 2>&1; then
+    echo "ERROR: HTTP server failed to start on port ${PORT}" >&2
+    exit 1
+  fi
   echo "Started HTTP server on port ${PORT} (pid ${SERVER_PID})"
 fi
 

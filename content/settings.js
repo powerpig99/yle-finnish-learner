@@ -2,31 +2,9 @@
 // SETTINGS + STATE MANAGEMENT
 // ==================================
 // State of target_language (cached from chrome storage sync)
-let targetLanguage = "EN-US";
-loadTargetLanguageFromChromeStorageSync().then((loadedTargetLanguage) => {
-    targetLanguage = loadedTargetLanguage;
-}).catch((error) => {
-    console.error("YleDualSubExtension: Error loading target language from storage:", error);
-});
+let targetLanguage = DEFAULT_TARGET_LANGUAGE;
 // State of Dual Sub Switch, to manage whether to add display subtitles wrapper
 let dualSubEnabled = false;
-/**
- * Load dual sub preference from Chrome storage
- * @returns {Promise<boolean>} - The loaded preference value
- */
-async function loadDualSubPreference() {
-    try {
-        const result = await chrome.storage.sync.get("dualSubEnabled");
-        if (result && typeof result.dualSubEnabled === 'boolean') {
-            dualSubEnabled = result.dualSubEnabled;
-        }
-        return dualSubEnabled;
-    }
-    catch (error) {
-        console.warn("YleDualSubExtension: Error loading dual sub preference:", error);
-        return dualSubEnabled;
-    }
-}
 // State of Auto-Pause feature
 let autoPauseEnabled = false;
 // State of Playback Speed (1x to 2x in 0.25 steps)
@@ -37,30 +15,6 @@ let detectedSourceLanguage = null;
 let translationProvider = 'google';
 function getCurrentTranslationProvider() {
     return translationProvider;
-}
-async function loadTranslationProviderPreference() {
-    try {
-        const result = await chrome.storage.sync.get(['translationProvider']);
-        if (typeof result.translationProvider === 'string' && result.translationProvider.length > 0) {
-            translationProvider = result.translationProvider;
-        }
-    }
-    catch (error) {
-        console.warn('DualSubExtension: Error loading translation provider preference:', error);
-    }
-}
-/**
- * Load extension enabled state from Chrome storage
- */
-async function loadExtensionEnabledState() {
-    try {
-        const result = await chrome.storage.sync.get(['extensionEnabled']);
-        extensionEnabled = result.extensionEnabled !== false; // Default to true
-    }
-    catch (error) {
-        console.warn('DualSubExtension: Error loading extension enabled state:', error);
-        extensionEnabled = true;
-    }
 }
 /**
  * Check if translation should be performed
@@ -81,21 +35,6 @@ function shouldTranslate() {
     return true;
 }
 /**
- * Load playback speed preference from Chrome storage
- */
-async function loadPlaybackSpeedPreference() {
-    try {
-        const result = await chrome.storage.sync.get(['playbackSpeed']);
-        if (typeof result.playbackSpeed === 'number') {
-            playbackSpeed = result.playbackSpeed;
-            applyPlaybackSpeed();
-        }
-    }
-    catch (error) {
-        console.warn('DualSubExtension: Error loading playback speed preference:', error);
-    }
-}
-/**
  * Apply the current playback speed to the video element
  */
 function applyPlaybackSpeed() {
@@ -106,7 +45,7 @@ function applyPlaybackSpeed() {
 }
 // Track video element to reapply speed on new videos
 let lastVideoElement = null;
-// Subtitle font size setting (small, medium, large, xlarge)
+// Subtitle font size setting (small, medium, large, xlarge, xxlarge, huge)
 let subtitleFontSize = "medium";
 // Font size scale factors based on rendered video width.
 const FONT_SIZE_SCALE_MAP = {
@@ -117,14 +56,6 @@ const FONT_SIZE_SCALE_MAP = {
     xxlarge: { mainScale: 0.034, translatedScale: 0.026, minMain: 20, maxMain: 96, minTrans: 16, maxTrans: 72 },
     huge: { mainScale: 0.040, translatedScale: 0.030, minMain: 24, maxMain: 120, minTrans: 18, maxTrans: 90 }
 };
-// Load saved subtitle font size from chrome storage
-chrome.storage.sync.get(['subtitleFontSize'], (result) => {
-    if (result.subtitleFontSize) {
-        subtitleFontSize = result.subtitleFontSize;
-    }
-    // Always apply font size (use default if not set)
-    applySubtitleFontSize();
-});
 /**
  * Apply the current subtitle font size via CSS injection
  * Uses CSS clamp() against the measured rendered video width.
@@ -157,19 +88,37 @@ function setupVideoSpeedControl() {
         lastVideoElement = video;
         applyPlaybackSpeed();
         // Reapply when video metadata loads (new video)
-        video.addEventListener('loadedmetadata', applyPlaybackSpeed);
+        video.addEventListener('loadedmetadata', () => {
+            applyPlaybackSpeed();
+            if (typeof getVideoTitle === 'function' && typeof loadMovieCacheAndUpdateMetadata === 'function') {
+                const settledTitle = getVideoTitle();
+                if (settledTitle && settledTitle !== currentMovieName) {
+                    loadMovieCacheAndUpdateMetadata(settledTitle).catch((error) => {
+                        console.error("YleDualSubExtension: Error loading movie cache on metadata load:", error);
+                    });
+                }
+            }
+        });
         video.addEventListener('play', applyPlaybackSpeed, { once: true });
         // Auto-pause event listeners
         video.addEventListener('seeked', handleVideoSeekedForAutoPause);
-        // On play (resume after pause), schedule auto-pause for remaining time
+        // On play or playing (resume after pause or buffering), schedule auto-pause for remaining time
         video.addEventListener('play', () => {
             if (autoPauseEnabled && extensionEnabled) {
                 scheduleAutoPause();
             }
         });
-        // On pause, clear any pending auto-pause timer
+        video.addEventListener('playing', () => {
+            if (autoPauseEnabled && extensionEnabled) {
+                scheduleAutoPause();
+            }
+        });
+        // On pause or buffering stall (waiting), clear pending timer to avoid spinning while stalled
         video.addEventListener('pause', () => {
             clearAutoPause();
+        });
+        video.addEventListener('waiting', () => {
+            clearAutoPause(false);
         });
         // On rate change, recalculate delay
         video.addEventListener('ratechange', () => {
@@ -178,7 +127,40 @@ function setupVideoSpeedControl() {
             }
         });
         // "New video" on source swap: same element, new src during SPA navigation.
+        let lastKnownMovieTitle = typeof currentMovieName === 'string' ? currentMovieName : null;
+        // CC ON/OFF and authoritative subtitle source-language detection via TextTrack API.
+        // YLE sets caption/subtitle track.mode to 'hidden' when CC is on, 'disabled' when off,
+        // and exposes the manifest language on track.language (e.g. 'fin', 'swe', 'eng').
+        // Exclude non-subtitle tracks (e.g. HLS 'metadata' id3 tracks).
+        const getActiveCaptionTrack = () => Array.from(video.textTracks).find(
+            t => t.mode !== 'disabled' && t.kind !== 'metadata' && t.kind !== 'chapters'
+        ) || null;
+        const readActiveTrackLanguage = (track) => {
+            if (!track || typeof track.language !== 'string') {
+                return null;
+            }
+            const rawLang = track.language.trim();
+            return rawLang ? normalizeLanguageCode(rawLang) : null;
+        };
+        const emitCcState = (enabled, reason) => {
+            document.dispatchEvent(new CustomEvent('yleNativeCaptionsToggled', {
+                bubbles: true,
+                detail: { enabled, reason }
+            }));
+        };
+        const emitSourceLanguage = (language) => {
+            document.dispatchEvent(new CustomEvent('yleSourceLanguageDetected', {
+                bubbles: true,
+                detail: { language }
+            }));
+        };
+        const initialTrack = getActiveCaptionTrack();
+        let _ccWasActive = Boolean(initialTrack);
+        let _lastTrackLanguage = readActiveTrackLanguage(initialTrack);
         video.addEventListener('loadstart', () => {
+            const previousTitle = typeof currentMovieName === 'string' ? currentMovieName : lastKnownMovieTitle;
+            _lastTrackLanguage = null;
+            detectedSourceLanguage = null;
             primeAutoPauseNavigationTarget(null);
             setCurrentSubtitleEndTime(null);
             clearAutoPause();
@@ -188,39 +170,43 @@ function setupVideoSpeedControl() {
             if (typeof loadMovieCacheAndUpdateMetadata !== 'function') {
                 return;
             }
-            loadMovieCacheAndUpdateMetadata().catch((error) => {
-                console.error("YleDualSubExtension: Error loading movie cache on source change:", error);
-            });
+            const immediateTitle = typeof getVideoTitle === 'function' ? getVideoTitle() : null;
+            // If React hasn't updated the title DOM yet during SPA navigation, wait for loadedmetadata
+            // instead of hydrating the previous episode's cache into the new episode session.
+            if (immediateTitle && immediateTitle !== previousTitle) {
+                lastKnownMovieTitle = immediateTitle;
+                loadMovieCacheAndUpdateMetadata(immediateTitle).catch((error) => {
+                    console.error("YleDualSubExtension: Error loading movie cache on source change:", error);
+                });
+            }
         });
-        // CC ON/OFF detection via TextTrack API
-        // YLE sets track.mode to 'hidden' when CC is on, 'disabled' when off.
-        // The 'change' event fires immediately when the user toggles CC in YLE's menu.
-        // No length guard — tracks load asynchronously after the video element appears.
-        const readCcActiveState = () => Array.from(video.textTracks).some(t => t.mode !== 'disabled');
-        const emitCcState = (enabled, reason) => {
-            document.dispatchEvent(new CustomEvent('yleNativeCaptionsToggled', {
-                bubbles: true,
-                detail: { enabled, reason }
-            }));
-        };
-        let _ccWasActive = readCcActiveState();
         const syncCcState = (reason) => {
-            const ccActive = readCcActiveState();
+            const activeTrack = getActiveCaptionTrack();
+            const ccActive = Boolean(activeTrack);
+            // Only update source language when a caption/subtitle track is active.
+            // Emit it before enabling CC so dscExtensionToggle sees the authoritative language immediately,
+            // and never emit null when turning CC off (which would spuriously re-render before disabling).
+            if (ccActive) {
+                const nextTrackLanguage = readActiveTrackLanguage(activeTrack);
+                if (nextTrackLanguage !== _lastTrackLanguage) {
+                    _lastTrackLanguage = nextTrackLanguage;
+                    emitSourceLanguage(nextTrackLanguage);
+                }
+            }
             if (ccActive === _ccWasActive)
                 return;
             _ccWasActive = ccActive;
             emitCcState(ccActive, reason);
         };
-        // Emit initial state so keyboard gating and panel state never stay stale.
+        // Emit initial authoritative track language and CC state so nothing stays stale.
+        if (_lastTrackLanguage) {
+            emitSourceLanguage(_lastTrackLanguage);
+        }
         emitCcState(_ccWasActive, 'init');
         video.textTracks.addEventListener('change', () => syncCcState('change'));
         video.textTracks.addEventListener('addtrack', () => syncCcState('addtrack'));
         video.textTracks.addEventListener('removetrack', () => syncCcState('removetrack'));
     }
-}
-// Initial setup for live-page injection (video already present).
-if (document.querySelector('video')) {
-    setupVideoSpeedControl();
 }
 /**
  * Check if a valid translation provider is configured
@@ -305,7 +291,7 @@ function handleVideoSeekedForAutoPause() {
 function getActiveCueEndTime(video) {
     let bestMatch = null;
     for (const track of Array.from(video.textTracks)) {
-        if (track.mode === 'disabled')
+        if (track.mode === 'disabled' || track.kind === 'metadata' || track.kind === 'chapters')
             continue;
         const activeCues = track.activeCues;
         if (!activeCues || activeCues.length === 0)
@@ -385,24 +371,28 @@ function scheduleAutoPause(fromRetry = false) {
     if (remaining <= 0) {
         return;
     }
-    const delay = (remaining / video.playbackRate) * 1000;
+    const rate = video.playbackRate > 0 ? video.playbackRate : 1;
+    const delay = (remaining / rate) * 1000;
     const pauseTarget = pauseAt;
     _autoPauseTimeout = setTimeout(function autoPauseCheck() {
         _autoPauseTimeout = null;
-        if (!autoPauseEnabled)
+        if (!autoPauseEnabled || !extensionEnabled)
             return;
         const v = document.querySelector('video');
-        if (v && !v.paused) {
-            if (v.currentTime >= pauseTarget) {
-                v.pause();
-            }
-            else {
-                // Timer fired early (seek-to-play startup delay causes video position
-                // to lag behind wall-clock timer). Re-schedule for remaining time.
-                const rem = pauseTarget - v.currentTime;
-                const reDelay = (rem / v.playbackRate) * 1000;
-                _autoPauseTimeout = setTimeout(autoPauseCheck, reDelay);
-            }
+        if (!v || v.paused || v.seeking)
+            return;
+        if (typeof v.readyState === 'number' && v.readyState < 3)
+            return;
+        if (v.currentTime >= pauseTarget) {
+            v.pause();
+        }
+        else {
+            // Timer fired early (seek-to-play startup delay causes video position
+            // to lag behind wall-clock timer). Re-schedule for remaining time with floor.
+            const rem = pauseTarget - v.currentTime;
+            const currentRate = v.playbackRate > 0 ? v.playbackRate : 1;
+            const reDelay = Math.max(20, (rem / currentRate) * 1000);
+            _autoPauseTimeout = setTimeout(autoPauseCheck, reDelay);
         }
     }, delay);
 }
@@ -419,72 +409,95 @@ function clearAutoPause(resetRetry = true) {
         _autoPauseLookupRetryCount = 0;
     }
 }
-/**
- * Load auto-pause preference from Chrome storage
- */
-async function loadAutoPausePreference() {
-    try {
-        const result = await chrome.storage.sync.get("autoPauseEnabled");
-        if (result && typeof result.autoPauseEnabled === 'boolean') {
-            autoPauseEnabled = result.autoPauseEnabled;
-            updateAutoPauseSwitchUI();
-        }
-    }
-    catch (error) {
-        console.warn("YleDualSubExtension: Error loading auto-pause preference:", error);
-    }
-}
-/**
- * Update auto-pause switch UI to match current state
- */
-function updateAutoPauseSwitchUI() {
-    ControlIntegration.updateState({ autoPauseEnabled });
-    const autoPauseCheckbox = document.getElementById('dsc-auto-pause-checkbox');
-    if (autoPauseCheckbox) {
-        autoPauseCheckbox.checked = autoPauseEnabled;
-    }
-    const autoPauseToggle = document.getElementById('dsc-auto-pause-toggle');
-    if (autoPauseToggle) {
-        autoPauseToggle.classList.toggle('active', autoPauseEnabled);
-    }
-}
+const SETTINGS_BOOTSTRAP_KEYS = [
+    'targetLanguage',
+    'dualSubEnabled',
+    'autoPauseEnabled',
+    'extensionEnabled',
+    'playbackSpeed',
+    'translationProvider',
+    'subtitleFontSize',
+];
+const _storageModifiedKeys = new Set();
 let _settingsBootstrapPromise = null;
+let _providerValidationSeq = 0;
+
 function startSettingsBootstrap() {
     if (!_settingsBootstrapPromise) {
-        _settingsBootstrapPromise = Promise.all([
-            loadDualSubPreference(),
-            loadAutoPausePreference(),
-            loadExtensionEnabledState(),
-            loadPlaybackSpeedPreference(),
-            loadTranslationProviderPreference(),
-        ]).catch((error) => {
-            console.warn('DualSubExtension: Settings bootstrap failed:', error);
-        });
+        _settingsBootstrapPromise = (async () => {
+            try {
+                const result = await safeStorageGet(SETTINGS_BOOTSTRAP_KEYS);
+                if (!_storageModifiedKeys.has('targetLanguage') &&
+                    typeof result.targetLanguage === 'string' &&
+                    result.targetLanguage.length > 0) {
+                    targetLanguage = result.targetLanguage;
+                }
+                if (!_storageModifiedKeys.has('dualSubEnabled') && typeof result.dualSubEnabled === 'boolean') {
+                    dualSubEnabled = result.dualSubEnabled;
+                }
+                if (!_storageModifiedKeys.has('autoPauseEnabled') && typeof result.autoPauseEnabled === 'boolean') {
+                    autoPauseEnabled = result.autoPauseEnabled;
+                }
+                if (!_storageModifiedKeys.has('extensionEnabled') && typeof result.extensionEnabled === 'boolean') {
+                    extensionEnabled = result.extensionEnabled;
+                }
+                if (!_storageModifiedKeys.has('playbackSpeed') && typeof result.playbackSpeed === 'number') {
+                    playbackSpeed = result.playbackSpeed;
+                }
+                if (!_storageModifiedKeys.has('translationProvider') &&
+                    typeof result.translationProvider === 'string' &&
+                    result.translationProvider.length > 0) {
+                    translationProvider = result.translationProvider;
+                }
+                if (!_storageModifiedKeys.has('subtitleFontSize') &&
+                    typeof result.subtitleFontSize === 'string' &&
+                    result.subtitleFontSize.length > 0) {
+                    subtitleFontSize = result.subtitleFontSize;
+                }
+                applySubtitleFontSize();
+                applyPlaybackSpeed();
+                if (typeof ControlIntegration !== 'undefined') {
+                    ControlIntegration.setTargetLanguage(targetLanguage);
+                    ControlIntegration.updateState({ autoPauseEnabled });
+                }
+                // If a subtitle already rendered before dualSubEnabled finished loading from storage,
+                // re-render it immediately so the translation line appears without waiting for the next cue.
+                if (dualSubEnabled &&
+                    shouldTranslate() &&
+                    typeof getNativeSubtitlesWrapper === 'function' &&
+                    typeof renderCurrentSubtitleImmediately === 'function') {
+                    const nativeWrapper = getNativeSubtitlesWrapper();
+                    const displayedWrapper = document.getElementById('displayed-subtitles-wrapper');
+                    if (nativeWrapper && (!displayedWrapper || !displayedWrapper.querySelector('.translated-text-span'))) {
+                        nativeWrapper.classList.add('dsc-original-hidden');
+                        renderCurrentSubtitleImmediately(nativeWrapper);
+                    }
+                }
+                const validationSeq = ++_providerValidationSeq;
+                const hasValidProvider = await checkHasValidProvider();
+                if (validationSeq === _providerValidationSeq && typeof ControlIntegration !== 'undefined') {
+                    ControlIntegration.updateState({
+                        showWarning: !hasValidProvider,
+                        warningMessage: hasValidProvider ? '' : 'Translation provider not configured'
+                    });
+                }
+            }
+            catch (error) {
+                console.warn('DualSubExtension: Settings bootstrap failed:', error);
+                applySubtitleFontSize();
+            }
+        })();
     }
     return _settingsBootstrapPromise;
 }
-// Load core settings on startup
+// Load all settings atomically on startup
 startSettingsBootstrap();
 chrome.storage.onChanged.addListener(async (changes, namespace) => {
     if (namespace !== 'sync') {
         return;
     }
-    if (changes.translationProvider ||
-        changes.googleCloudApiKey ||
-        changes.deeplApiKey ||
-        changes.claudeApiKey ||
-        changes.geminiApiKey ||
-        changes.grokApiKey ||
-        changes.kimiApiKey) {
-        if (changes.translationProvider && typeof changes.translationProvider.newValue === 'string') {
-            translationProvider = changes.translationProvider.newValue || 'google';
-        }
-        const hasValidProvider = await checkHasValidProvider();
-        // Unified control panel migration: warning state is managed by dsc panel.
-        ControlIntegration.updateState({
-            showWarning: !hasValidProvider,
-            warningMessage: hasValidProvider ? '' : 'Translation provider not configured'
-        });
+    for (const key of Object.keys(changes)) {
+        _storageModifiedKeys.add(key);
     }
     if (changes.subtitleFontSize) {
         const newSize = changes.subtitleFontSize.newValue;
@@ -494,14 +507,46 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
         }
     }
     if (changes.extensionEnabled) {
-        const newEnabled = changes.extensionEnabled.newValue !== false;
-        if (newEnabled !== extensionEnabled) {
-            extensionEnabled = newEnabled;
-            ControlIntegration.updateState({ extensionEnabled: newEnabled });
+        const newUserEnabled = changes.extensionEnabled.newValue !== false;
+        if (typeof ControlIntegration !== 'undefined' &&
+            typeof ControlIntegration.setUserExtensionEnabled === 'function') {
+            ControlIntegration.setUserExtensionEnabled(newUserEnabled, { persist: false });
+            extensionEnabled = ControlIntegration.getState().extensionEnabled;
+        }
+        else {
+            extensionEnabled = newUserEnabled;
+        }
+    }
+    if (changes.dualSubEnabled && typeof changes.dualSubEnabled.newValue === 'boolean') {
+        const nextDualSub = changes.dualSubEnabled.newValue;
+        if (nextDualSub !== dualSubEnabled) {
+            dualSubEnabled = nextDualSub;
+            ControlIntegration.updateState({ dualSubEnabled: nextDualSub });
+            document.dispatchEvent(new CustomEvent('dscDualSubToggle', {
+                detail: { enabled: nextDualSub }
+            }));
+        }
+    }
+    if (changes.autoPauseEnabled && typeof changes.autoPauseEnabled.newValue === 'boolean') {
+        const nextAutoPause = changes.autoPauseEnabled.newValue;
+        if (nextAutoPause !== autoPauseEnabled) {
+            autoPauseEnabled = nextAutoPause;
+            ControlIntegration.updateState({ autoPauseEnabled: nextAutoPause });
+            document.dispatchEvent(new CustomEvent('dscAutoPauseToggle', {
+                detail: { enabled: nextAutoPause }
+            }));
+        }
+    }
+    if (changes.playbackSpeed && typeof changes.playbackSpeed.newValue === 'number') {
+        const nextSpeed = changes.playbackSpeed.newValue;
+        if (nextSpeed !== playbackSpeed) {
+            playbackSpeed = nextSpeed;
+            applyPlaybackSpeed();
+            ControlIntegration.updateState({ playbackSpeed: nextSpeed });
         }
     }
     if (changes.targetLanguage) {
-        const newTargetLanguage = changes.targetLanguage.newValue || 'EN-US';
+        const newTargetLanguage = changes.targetLanguage.newValue || DEFAULT_TARGET_LANGUAGE;
         const previousTargetLanguage = targetLanguage;
         targetLanguage = newTargetLanguage;
         ControlIntegration.setTargetLanguage(newTargetLanguage);
@@ -509,6 +554,26 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
             document.dispatchEvent(new CustomEvent('dscTargetLanguageChanged', {
                 detail: { targetLanguage: newTargetLanguage }
             }));
+        }
+    }
+    if (changes.translationProvider ||
+        changes.googleCloudApiKey ||
+        changes.deeplApiKey ||
+        changes.claudeApiKey ||
+        changes.geminiApiKey ||
+        changes.grokApiKey ||
+        changes.kimiApiKey) {
+        if (changes.translationProvider) {
+            const nextProvider = changes.translationProvider.newValue;
+            translationProvider = typeof nextProvider === 'string' && nextProvider ? nextProvider : 'google';
+        }
+        const validationSeq = ++_providerValidationSeq;
+        const hasValidProvider = await checkHasValidProvider();
+        if (validationSeq === _providerValidationSeq) {
+            ControlIntegration.updateState({
+                showWarning: !hasValidProvider,
+                warningMessage: hasValidProvider ? '' : 'Translation provider not configured'
+            });
         }
     }
 });

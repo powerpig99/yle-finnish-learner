@@ -44,9 +44,17 @@ async function openDatabase() {
             reject(DBOpenRequest.error);
         }
 
+        // Handle blocked upgrade when another tab holds an older connection open
+        DBOpenRequest.onblocked = (_event) => {
+            console.warn("YleDualSubExtension: openDatabase: Database upgrade blocked by another open tab.");
+        };
+
         // Handle success
         DBOpenRequest.onsuccess = (_event) => {
             const db = DBOpenRequest.result;
+            db.onversionchange = () => {
+                db.close();
+            };
             resolve(db);
         };
 
@@ -139,6 +147,7 @@ async function saveSubtitlesBatch(db, subtitles) {
             transaction.oncomplete = () => {
                 if (errorOccurred) {
                     reject(new Error("One or more errors occurred during batch subtitle save."));
+                    return;
                 }
                 resolve(savedCount);
             };
@@ -243,27 +252,71 @@ async function clearAllSubtitles(db) {
             const transaction = db.transaction([SUBTITLE_CACHE_OBJECT_STORE], 'readwrite');
             const objectStore = transaction.objectStore(SUBTITLE_CACHE_OBJECT_STORE);
 
+            let count = 0;
             const countRequest = objectStore.count();
             countRequest.onsuccess = () => {
-                const count = countRequest.result;
-                const clearRequest = objectStore.clear();
-
-                clearRequest.onsuccess = () => {
-                    resolve(count);
-                };
-
-                clearRequest.onerror = (_event) => {
-                    console.error("YleDualSubExtension: clearAllSubtitles: Error clearing subtitles:", clearRequest.error);
-                    reject(clearRequest.error);
-                };
+                count = countRequest.result;
             };
-
             countRequest.onerror = (_event) => {
                 console.error("YleDualSubExtension: clearAllSubtitles: Error counting subtitles:", countRequest.error);
-                reject(countRequest.error);
+            };
+
+            const clearRequest = objectStore.clear();
+            clearRequest.onerror = (_event) => {
+                console.error("YleDualSubExtension: clearAllSubtitles: Error clearing subtitles:", clearRequest.error);
+            };
+
+            transaction.oncomplete = () => {
+                resolve(count);
+            };
+
+            transaction.onerror = (_event) => {
+                console.error("YleDualSubExtension: clearAllSubtitles: Transaction error:", transaction.error);
+                reject(transaction.error);
+            };
+
+            transaction.onabort = (_event) => {
+                console.error("YleDualSubExtension: clearAllSubtitles: Transaction aborted:", transaction.error);
+                reject(transaction.error || new Error("clearAllSubtitles transaction aborted"));
             };
         } catch (error) {
             console.error("YleDualSubExtension: clearAllSubtitles: Error in transaction:", error);
+            reject(error);
+        }
+    });
+}
+
+/**
+ * Count entries in an IndexedDB object store.
+ * @param {IDBDatabase} db - Opening database instance
+ * @param {string} storeName - Object store name
+ * @returns {Promise<number>} Number of entries in the store
+ */
+async function countObjectStoreEntries(db, storeName) {
+    return new Promise((resolve, reject) => {
+        try {
+            const transaction = db.transaction([storeName], 'readonly');
+            const objectStore = transaction.objectStore(storeName);
+            const countRequest = objectStore.count();
+
+            countRequest.onsuccess = () => {
+                resolve(countRequest.result || 0);
+            };
+
+            countRequest.onerror = (_event) => {
+                console.error(`YleDualSubExtension: countObjectStoreEntries(${storeName}): Error:`, countRequest.error);
+                reject(countRequest.error);
+            };
+
+            transaction.onerror = (_event) => {
+                reject(transaction.error);
+            };
+
+            transaction.onabort = (_event) => {
+                reject(transaction.error || new Error(`countObjectStoreEntries(${storeName}) aborted`));
+            };
+        } catch (error) {
+            console.error(`YleDualSubExtension: countObjectStoreEntries(${storeName}): Error in transaction:`, error);
             reject(error);
         }
     });
@@ -324,13 +377,20 @@ async function upsertMovieMetadata(db, movieName, lastAccessedDays) {
 
             const DBUpsertMovieMetadataRequest = objectStore.put(metadata);
 
-            DBUpsertMovieMetadataRequest.onsuccess = (_event) => {
+            DBUpsertMovieMetadataRequest.onerror = (_event) => {
+                console.error("YleDualSubExtension: upsertMovieMetadata: Error saving movie metadata:", DBUpsertMovieMetadataRequest.error);
+            };
+
+            transaction.oncomplete = () => {
                 resolve();
             };
 
-            DBUpsertMovieMetadataRequest.onerror = (_event) => {
-                console.error("YleDualSubExtension: upsertMovieMetadata: Error saving movie metadata:", DBUpsertMovieMetadataRequest.error);
-                reject(DBUpsertMovieMetadataRequest.error);
+            transaction.onerror = (_event) => {
+                reject(transaction.error);
+            };
+
+            transaction.onabort = (_event) => {
+                reject(transaction.error || new Error("upsertMovieMetadata transaction aborted"));
             };
 
         } catch (error) {
@@ -384,13 +444,20 @@ async function deleteMovieMetadata(db, movieName) {
 
             const DBDeleteMovieMetadataRequest = objectStore.delete(movieName);
 
-            DBDeleteMovieMetadataRequest.onsuccess = (_event) => {
+            DBDeleteMovieMetadataRequest.onerror = (_event) => {
+                console.error("YleDualSubExtension: deleteMovieMetadata: Error deleting movie metadata:", DBDeleteMovieMetadataRequest.error);
+            };
+
+            transaction.oncomplete = () => {
                 resolve();
             };
 
-            DBDeleteMovieMetadataRequest.onerror = (_event) => {
-                console.error("YleDualSubExtension: deleteMovieMetadata: Error deleting movie metadata:", DBDeleteMovieMetadataRequest.error);
-                reject(DBDeleteMovieMetadataRequest.error);
+            transaction.onerror = (_event) => {
+                reject(transaction.error);
+            };
+
+            transaction.onabort = (_event) => {
+                reject(transaction.error || new Error("deleteMovieMetadata transaction aborted"));
             };
 
         } catch (error) {
@@ -505,13 +572,20 @@ async function saveWordTranslation(db, word, targetLanguage, translation, source
 
             const DBSaveRequest = objectStore.put(wordTranslation);
 
-            DBSaveRequest.onsuccess = (_event) => {
+            DBSaveRequest.onerror = (_event) => {
+                console.error("YleDualSubExtension: saveWordTranslation: Error saving word translation:", DBSaveRequest.error);
+            };
+
+            transaction.oncomplete = () => {
                 resolve();
             };
 
-            DBSaveRequest.onerror = (_event) => {
-                console.error("YleDualSubExtension: saveWordTranslation: Error saving word translation:", DBSaveRequest.error);
-                reject(DBSaveRequest.error);
+            transaction.onerror = (_event) => {
+                reject(transaction.error);
+            };
+
+            transaction.onabort = (_event) => {
+                reject(transaction.error || new Error("saveWordTranslation transaction aborted"));
             };
 
         } catch (error) {
@@ -533,23 +607,30 @@ async function clearAllWordTranslations(db) {
             const transaction = db.transaction([WORD_TRANSLATION_OBJECT_STORE], 'readwrite');
             const objectStore = transaction.objectStore(WORD_TRANSLATION_OBJECT_STORE);
 
+            let count = 0;
             const countRequest = objectStore.count();
             countRequest.onsuccess = () => {
-                const count = countRequest.result;
-                const clearRequest = objectStore.clear();
-
-                clearRequest.onsuccess = () => {
-                    resolve(count);
-                };
-
-                clearRequest.onerror = (_event) => {
-                    console.error("YleDualSubExtension: clearAllWordTranslations: Error:", clearRequest.error);
-                    reject(clearRequest.error);
-                };
+                count = countRequest.result;
+            };
+            countRequest.onerror = (_event) => {
+                console.error("YleDualSubExtension: clearAllWordTranslations: Error counting:", countRequest.error);
             };
 
-            countRequest.onerror = (_event) => {
-                reject(countRequest.error);
+            const clearRequest = objectStore.clear();
+            clearRequest.onerror = (_event) => {
+                console.error("YleDualSubExtension: clearAllWordTranslations: Error:", clearRequest.error);
+            };
+
+            transaction.oncomplete = () => {
+                resolve(count);
+            };
+
+            transaction.onerror = (_event) => {
+                reject(transaction.error);
+            };
+
+            transaction.onabort = (_event) => {
+                reject(transaction.error || new Error("clearAllWordTranslations transaction aborted"));
             };
 
         } catch (error) {
@@ -569,6 +650,7 @@ if (typeof module !== 'undefined' && typeof module.exports !== 'undefined') {
         loadSubtitlesByMovieName,
         clearSubtitlesByMovieName,
         clearAllSubtitles,
+        countObjectStoreEntries,
         getMovieMetadata,
         upsertMovieMetadata,
         getAllMovieMetadata,

@@ -162,7 +162,7 @@ function setPassThroughSubtitleState(normalizedText) {
         updatedAt: Date.now(),
     });
     clearEchoBackRetryState(key);
-    dispatchTranslationResolved(key);
+    dispatchTranslationStateChanged(key);
     return true;
 }
 const TRANSLATION_FAILURE_COOLDOWN_MS = 30000;
@@ -286,13 +286,21 @@ function isLikelyWrappedEchoBackTranslation(originalText, translatedText) {
     return prefixWords + suffixWords <= 3;
 }
 
-function dispatchTranslationResolved(key) {
-    dispatchTranslationStateChanged(key);
-    document.dispatchEvent(new CustomEvent('dscTranslationResolved', { detail: { key } }));
-}
-
 function dispatchTranslationStateChanged(key) {
     document.dispatchEvent(new CustomEvent('dscTranslationStateChanged', { detail: { key } }));
+}
+
+function isPermanentProviderError(errorMessage) {
+    if (typeof errorMessage !== 'string' || !errorMessage.trim()) {
+        return false;
+    }
+    const normalized = errorMessage.toLowerCase();
+    return normalized.includes('api key') ||
+        normalized.includes('access denied') ||
+        normalized.includes('quota') ||
+        normalized.includes('not configured') ||
+        normalized.includes('extension context invalidated') ||
+        /\berror:\s*4(?!29)\d\d\b/.test(normalized);
 }
 
 function classifySubtitleTranslationResult(rawSubtitleText, translatedText, expectedGeneration = getCurrentTranslationSessionGeneration()) {
@@ -372,7 +380,7 @@ function commitSubtitleTranslationSuccess(normalizedOriginalText, resolvedText, 
         updatedAt: Date.now(),
     });
     clearEchoBackRetryState(key);
-    dispatchTranslationResolved(key);
+    dispatchTranslationStateChanged(key);
     return true;
 }
 
@@ -467,7 +475,7 @@ function markTranslationFailed(rawSubtitleText, errorMessage, cooldownOrOptions 
             updatedAt: Date.now(),
         });
         clearEchoBackRetryState(key);
-        dispatchTranslationResolved(key);
+        dispatchTranslationStateChanged(key);
         return true;
     }
     const { cooldownMs, isEchoBack } = parseTranslationFailureOptions(cooldownOrOptions);
@@ -494,7 +502,7 @@ function markTranslationFailed(rawSubtitleText, errorMessage, cooldownOrOptions 
         nextRetryAt,
         updatedAt: now,
     });
-    dispatchTranslationResolved(key);
+    dispatchTranslationStateChanged(key);
     return true;
 }
 function clearSubtitleTranslationState() {
@@ -524,14 +532,31 @@ function resetNavigationSubtitleTimeline() {
     if (typeof currentMovieName !== 'undefined') {
         currentMovieName = null;
     }
+    if (typeof clearRecentSubtitleContext === 'function') {
+        clearRecentSubtitleContext();
+    }
     fullSubtitles.length = 0;
     ControlIntegration.setSubtitles(fullSubtitles);
+    if (typeof document?.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('dscResetVttSession'));
+    }
 }
 function mergeSubtitlesIntoNavigationCache(subtitles) {
     if (!Array.isArray(subtitles) || subtitles.length === 0) {
         return;
     }
+    let hasTimedSubtitles = false;
+    for (const sub of subtitles) {
+        if (sub.startTime !== undefined && sub.endTime !== undefined) {
+            hasTimedSubtitles = true;
+            break;
+        }
+    }
+    if (!hasTimedSubtitles) {
+        return;
+    }
     const existingFullSubtitleKeys = new Set(fullSubtitles.map(sub => buildFullSubtitleKey(sub.startTime, sub.endTime, sub.text)));
+    let didAdd = false;
     for (const sub of subtitles) {
         if (sub.startTime === undefined || sub.endTime === undefined) {
             continue;
@@ -540,7 +565,11 @@ function mergeSubtitlesIntoNavigationCache(subtitles) {
         if (!existingFullSubtitleKeys.has(fullSubtitleKey)) {
             existingFullSubtitleKeys.add(fullSubtitleKey);
             fullSubtitles.push({ startTime: sub.startTime, endTime: sub.endTime, text: sub.text });
+            didAdd = true;
         }
+    }
+    if (!didAdd) {
+        return;
     }
     fullSubtitles.sort((a, b) => a.startTime - b.startTime);
     // Sync ACCUMULATED subtitles with ControlIntegration for skip/repeat functionality
@@ -551,12 +580,20 @@ function queuePendingBatchSubtitles(subtitles, generation = getCurrentTranslatio
     if (!Array.isArray(subtitles) || subtitles.length === 0) {
         return;
     }
-    pendingBatchSubtitles.push({
+    const entry = {
         subtitles,
         generation,
         forceRetry: options.forceRetry === true,
         suppressIndicator: options.suppressIndicator === true,
-    });
+        priority: options.priority === true,
+        alreadyEnqueued: options.alreadyEnqueued === true,
+    };
+    if (entry.priority) {
+        pendingBatchSubtitles.unshift(entry);
+    }
+    else {
+        pendingBatchSubtitles.push(entry);
+    }
 }
 
 function appendBatchRetryLimitReached(errorMessage) {
@@ -613,27 +650,45 @@ function logSubtitleTranslationFailure({
     logFailure(buildSubtitleTranslationFailureSummary(payload), payload);
 }
 
-async function processSubtitleChunkWithRetries(chunk, batchGeneration, translationProvider) {
+async function processSubtitleChunkWithRetries(
+    chunk,
+    batchGeneration,
+    translationProvider,
+    batchTargetLanguage = targetLanguage,
+    batchMovieName = currentMovieName
+) {
     const toCacheSubtitleRecords = [];
     let completedCount = 0;
     let pendingSubtitles = chunk.slice();
     const lastFailureDetails = new Map();
 
     for (let attempt = 1; attempt <= BATCH_SUBTITLE_MAX_ATTEMPTS && pendingSubtitles.length > 0; attempt++) {
+        if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+            break;
+        }
         const texts = pendingSubtitles.map(sub => sub.text);
         const isFinalAttempt = attempt === BATCH_SUBTITLE_MAX_ATTEMPTS;
 
         if (attempt > 1 && translationProvider === 'google') {
             await sleep(500);
+            if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                break;
+            }
         }
 
         try {
-            const [isSucceeded, translationResponse] = await fetchBatchTranslation(texts);
+            const [isSucceeded, translationResponse] = await fetchBatchTranslation(texts, batchTargetLanguage);
+            if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                break;
+            }
             if (!isSucceeded) {
-                if (!isFinalAttempt) {
+                const isPermanent = isPermanentProviderError(translationResponse);
+                if (!isFinalAttempt && !isPermanent) {
                     continue;
                 }
-                const finalErrorMessage = appendBatchRetryLimitReached(translationResponse);
+                const finalErrorMessage = isPermanent
+                    ? String(translationResponse || 'Translation failed')
+                    : appendBatchRetryLimitReached(translationResponse);
                 logSubtitleTranslationFailure({
                     provider: translationProvider,
                     failureType: 'provider_request_failed',
@@ -665,11 +720,12 @@ async function processSubtitleChunkWithRetries(chunk, batchGeneration, translati
                         continue;
                     }
                     completedCount += 1;
-                    if (currentMovieName) {
+                    const resolvedMovieName = batchMovieName || currentMovieName;
+                    if (resolvedMovieName) {
                         toCacheSubtitleRecords.push({
-                            movieName: currentMovieName,
+                            movieName: resolvedMovieName,
                             originalLanguage: "FI",
-                            targetLanguage,
+                            targetLanguage: batchTargetLanguage,
                             originalText: toTranslationKey(rawSubtitleText),
                             translatedText: result.text,
                         });
@@ -708,10 +764,17 @@ async function processSubtitleChunkWithRetries(chunk, batchGeneration, translati
             pendingSubtitles = nextPendingSubtitles;
         }
         catch (error) {
-            if (!isFinalAttempt) {
+            if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                break;
+            }
+            const rawErrorMsg = error.message || String(error);
+            const isPermanent = isPermanentProviderError(rawErrorMsg);
+            if (!isFinalAttempt && !isPermanent) {
                 continue;
             }
-            const errorMessage = appendBatchRetryLimitReached(error.message || String(error));
+            const errorMessage = isPermanent
+                ? rawErrorMsg
+                : appendBatchRetryLimitReached(rawErrorMsg);
             logSubtitleTranslationFailure({
                 provider: translationProvider,
                 failureType: 'provider_exception',
@@ -731,6 +794,25 @@ async function processSubtitleChunkWithRetries(chunk, batchGeneration, translati
     return { completedCount, toCacheSubtitleRecords };
 }
 
+function persistTranslatedRecords(toCacheSubtitleRecords) {
+    if (!Array.isArray(toCacheSubtitleRecords) || toCacheSubtitleRecords.length === 0) {
+        return;
+    }
+    if (globalDatabaseInstance) {
+        saveSubtitlesBatch(globalDatabaseInstance, toCacheSubtitleRecords).catch((error) => {
+            console.error("YleDualSubExtension: Error saving batch to cache:", error);
+        });
+        return;
+    }
+    if (typeof getDatabase === 'function') {
+        getDatabase()
+            .then((db) => saveSubtitlesBatch(db, toCacheSubtitleRecords))
+            .catch((error) => {
+                console.error("YleDualSubExtension: Error saving batch to cache:", error);
+            });
+    }
+}
+
 /**
  * Handle batch translation of all subtitles with context
  * @param {Array<{text: string, startTime: number, endTime: number}>} subtitles - All subtitles with timing
@@ -745,8 +827,19 @@ async function handleBatchTranslation(subtitles, options = {}) {
     if (!isBatchTranslating && fullSubtitles.length === 0) {
         hasShownBatchTranslationIndicator = false;
     }
+    // Always merge timing data synchronously so subtitle navigation works even if translation is off.
     mergeSubtitlesIntoNavigationCache(subtitles);
-    queuePendingBatchSubtitles(subtitles, getCurrentTranslationSessionGeneration(), options);
+    const queuedGeneration = getCurrentTranslationSessionGeneration();
+    if (typeof startSettingsBootstrap === 'function') {
+        await startSettingsBootstrap();
+        if (!isCurrentTranslationSessionGeneration(queuedGeneration)) {
+            return;
+        }
+    }
+    if (typeof shouldTranslate === 'function' && !shouldTranslate()) {
+        return;
+    }
+    queuePendingBatchSubtitles(subtitles, queuedGeneration, options);
     if (isBatchTranslating) {
         return;
     }
@@ -761,15 +854,37 @@ async function handleBatchTranslation(subtitles, options = {}) {
                 : getCurrentTranslationSessionGeneration();
             const forceRetry = queuedBatch?.forceRetry === true;
             const suppressIndicator = queuedBatch?.suppressIndicator === true;
+            const alreadyEnqueued = queuedBatch?.alreadyEnqueued === true;
             if (!Array.isArray(currentBatch) || currentBatch.length === 0) {
                 continue;
             }
+            if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                continue;
+            }
+            if (typeof waitForActiveMovieCacheLoad === 'function') {
+                await waitForActiveMovieCacheLoad(batchGeneration);
+                if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                    continue;
+                }
+            }
+            if (typeof shouldTranslate === 'function' && !shouldTranslate()) {
+                continue;
+            }
+            const batchTargetLanguage = targetLanguage;
+            const batchMovieName = currentMovieName;
             const translationProvider = getCurrentTranslationProvider();
-            const toTranslateSubtitles = currentBatch.filter(sub => enqueueTranslation(sub.text, batchGeneration, { forceRetry }));
+            const toTranslateSubtitles = alreadyEnqueued
+                ? currentBatch.filter((sub) => {
+                    const entry = subtitleState.get(toTranslationKey(normalizeSubtitleText(sub.text)));
+                    return entry?.status === 'pending' && entry.generation === batchGeneration;
+                })
+                : currentBatch.filter(sub => enqueueTranslation(sub.text, batchGeneration, { forceRetry }));
             if (toTranslateSubtitles.length === 0) {
                 continue;
             }
-            batchTranslationProgress = { current: 0, total: toTranslateSubtitles.length };
+            if (!alreadyEnqueued) {
+                batchTranslationProgress = { current: 0, total: toTranslateSubtitles.length };
+            }
             if (!suppressIndicator && !hasShownBatchTranslationIndicator) {
                 showBatchTranslationIndicator();
                 hasShownBatchTranslationIndicator = true;
@@ -782,24 +897,46 @@ async function handleBatchTranslation(subtitles, options = {}) {
                 chunks.push(toTranslateSubtitles.slice(i, i + CHUNK_SIZE));
             }
             for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+                if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                    break;
+                }
                 const chunk = chunks[chunkIndex];
                 // Delay only for free Google scraper endpoint to reduce rate-limit pressure.
                 if (chunkIndex > 0 && translationProvider === 'google') {
                     await sleep(500);
+                    if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                        break;
+                    }
                 }
                 const { completedCount, toCacheSubtitleRecords } = await processSubtitleChunkWithRetries(
                     chunk,
                     batchGeneration,
-                    translationProvider
+                    translationProvider,
+                    batchTargetLanguage,
+                    batchMovieName
                 );
-                if (globalDatabaseInstance && toCacheSubtitleRecords.length > 0) {
-                    saveSubtitlesBatch(globalDatabaseInstance, toCacheSubtitleRecords).catch((error) => {
-                        console.error("YleDualSubExtension: Error saving batch to cache:", error);
-                    });
+                if (!isCurrentTranslationSessionGeneration(batchGeneration)) {
+                    break;
                 }
-                if (!suppressIndicator && isCurrentTranslationSessionGeneration(batchGeneration)) {
+                persistTranslatedRecords(toCacheSubtitleRecords);
+                if (!suppressIndicator) {
                     batchTranslationProgress.current += completedCount;
                     updateBatchTranslationIndicator();
+                }
+                // Yield to high-priority visible/manual translation requests between chunks.
+                if (chunkIndex + 1 < chunks.length &&
+                    pendingBatchSubtitles.length > 0 &&
+                    pendingBatchSubtitles[0]?.priority === true) {
+                    const remainingSubtitles = chunks.slice(chunkIndex + 1).flat();
+                    pendingBatchSubtitles.splice(1, 0, {
+                        subtitles: remainingSubtitles,
+                        generation: batchGeneration,
+                        forceRetry: false,
+                        suppressIndicator,
+                        priority: false,
+                        alreadyEnqueued: true,
+                    });
+                    break;
                 }
             }
         }
@@ -825,6 +962,7 @@ async function requestVisibleSubtitleTranslation(rawSubtitleText) {
     await handleBatchTranslation([{ text: normalizedText }], {
         forceRetry: currentEntry?.status === 'failed',
         suppressIndicator: true,
+        priority: true,
     });
     return true;
 }
@@ -842,6 +980,7 @@ async function requestManualSubtitleRetranslation(rawSubtitleText) {
     await handleBatchTranslation([{ text: normalizedText }], {
         forceRetry: true,
         suppressIndicator: true,
+        priority: true,
     });
     return true;
 }

@@ -5,10 +5,10 @@ const SUBTITLE_WRAPPER_SELECTORS = [
     '[data-testid="subtitles-wrapper"]',
     '[data-testid*="subtitles"]',
     '[data-testid*="subtitle"]',
-    '[aria-live="polite"]',
-    '[role="status"]',
     '[class*="Subtitles"]',
-    '[class*="Subtitle"]'
+    '[class*="Subtitle"]',
+    '[aria-live="polite"]',
+    '[role="status"]'
 ];
 let cachedNativeSubtitlesWrapper = null;
 /**
@@ -26,31 +26,37 @@ function getSubtitleTextElements(container) {
     });
     return leaves;
 }
-function isLikelySubtitleWrapper(element) {
+function isLikelySubtitleWrapper(element, scopedToPlayer = false) {
     if (!element)
         return false;
     if (element.id === "displayed-subtitles-wrapper")
         return false;
-    if (element.closest?.('#dual-sub-overlay'))
-        return false;
     const testId = element.getAttribute('data-testid') || '';
-    const ariaLive = element.getAttribute('aria-live') || '';
-    const role = element.getAttribute('role') || '';
     if (testId.toLowerCase().includes('subtitle'))
         return true;
-    if (ariaLive === 'polite')
+    if (!scopedToPlayer) {
+        return false;
+    }
+    const ariaLive = element.getAttribute('aria-live') || '';
+    const role = element.getAttribute('role') || '';
+    if (ariaLive === 'polite' || role === 'status') {
         return true;
-    if (role === 'status')
-        return true;
+    }
     return getSubtitleTextElements(element).length > 0;
 }
 function findNativeSubtitlesWrapper() {
+    const exactWrapper = document.querySelector('[data-testid="subtitles-wrapper"]');
+    if (exactWrapper && exactWrapper.id !== 'displayed-subtitles-wrapper') {
+        return exactWrapper;
+    }
     const playerUI = document.querySelector('[class*="PlayerUI__UI"]');
-    const scope = playerUI || document;
+    if (!playerUI) {
+        return null;
+    }
     for (const selector of SUBTITLE_WRAPPER_SELECTORS) {
-        const candidates = Array.from(scope.querySelectorAll(selector));
+        const candidates = Array.from(playerUI.querySelectorAll(selector));
         for (const candidate of candidates) {
-            if (isLikelySubtitleWrapper(candidate)) {
+            if (isLikelySubtitleWrapper(candidate, true)) {
                 return candidate;
             }
         }
@@ -87,7 +93,7 @@ function resolveDisplayedSubtitleEndTimeFromActiveCues(displayedText, videoEleme
     let bestTextMatch = null;
     let bestActiveCue = null;
     for (const track of Array.from(videoElement.textTracks)) {
-        if (track.mode === "disabled")
+        if (track.mode === "disabled" || track.kind === "metadata" || track.kind === "chapters")
             continue;
         const activeCues = track.activeCues;
         if (!activeCues || activeCues.length === 0)
@@ -418,19 +424,28 @@ function syncDisplayedSubtitlesWrapperVideoGeometry(displayedSubtitlesWrapper = 
 function isMutationRelatedToSubtitlesWrapper(mutation) {
     try {
         const target = mutation?.target;
+        if (!(target instanceof Element)) {
+            return false;
+        }
+        if (target.id === 'displayed-subtitles-wrapper' || target.closest('#displayed-subtitles-wrapper')) {
+            return false;
+        }
+        if (target.dataset?.["testid"] === "subtitles-wrapper") {
+            cachedNativeSubtitlesWrapper = target;
+            return true;
+        }
+        if (cachedNativeSubtitlesWrapper && document.contains(cachedNativeSubtitlesWrapper)) {
+            return target === cachedNativeSubtitlesWrapper || cachedNativeSubtitlesWrapper.contains(target);
+        }
+        // Only scan for wrapper when mutation happens inside a player UI container or adds a subtitle node.
+        if (!target.closest('[class*="PlayerUI__UI"]')) {
+            return false;
+        }
         const wrapper = getNativeSubtitlesWrapper();
-        if (wrapper && target === wrapper) {
-            return true;
+        if (!wrapper) {
+            return false;
         }
-        if (target?.dataset?.["testid"] === "subtitles-wrapper") {
-            return true;
-        }
-        // Also detect mutations on children of the wrapper (e.g. LiveRegion child)
-        // YLE may mutate subtitle-row divs inside a child container
-        if (wrapper && target && wrapper.contains(target)) {
-            return true;
-        }
-        return false;
+        return target === wrapper || wrapper.contains(target);
     }
     catch (error) {
         console.warn("YleDualSubExtension: Catch error checking mutation related to subtitles wrapper:", error);
@@ -603,35 +618,28 @@ function handleSubtitlesWrapperMutation(mutation) {
     originalSubtitlesWrapper.classList.add('dsc-original-hidden');
     const displayedSubtitlesWrapper = createAndPositionDisplayedSubtitlesWrapper(originalSubtitlesWrapper);
     syncDisplayedSubtitlesWrapperVideoGeometry(displayedSubtitlesWrapper);
-    if (mutation.addedNodes.length > 0) {
-        const finnishTextElements = getSubtitleTextElements(originalSubtitlesWrapper);
-        // Get the current Finnish text
-        const currentFinnishText = Array.from(finnishTextElements)
-            .map((el) => (el.textContent || ''))
-            .join(" ")
-            .replace(/\n/g, " ")
-            .replace(/\s+/g, " ")
-            .trim();
-        // Skip re-render if the text hasn't changed (prevents flicker when controls appear/disappear)
-        if (currentFinnishText === lastDisplayedSubtitleText && displayedSubtitlesWrapper.innerHTML !== "") {
-            return;
-        }
-        lastDisplayedSubtitleText = currentFinnishText;
+    const finnishTextElements = getSubtitleTextElements(originalSubtitlesWrapper);
+    if (finnishTextElements.length === 0) {
         clearActiveTranslationSpans();
         displayedSubtitlesWrapper.innerHTML = "";
-        addContentToDisplayedSubtitlesWrapper(displayedSubtitlesWrapper, finnishTextElements);
+        lastDisplayedSubtitleText = "";
+        setCurrentSubtitleEndTime(null);
+        return;
     }
-    else {
-        // No added nodes - subtitles might have been cleared
-        // Check if the original wrapper is now empty
-        const finnishTextElements = getSubtitleTextElements(originalSubtitlesWrapper);
-        if (finnishTextElements.length === 0) {
-            clearActiveTranslationSpans();
-            displayedSubtitlesWrapper.innerHTML = "";
-            lastDisplayedSubtitleText = "";
-            setCurrentSubtitleEndTime(null);
-        }
+    const currentFinnishText = Array.from(finnishTextElements)
+        .map((el) => (el.textContent || ''))
+        .join(" ")
+        .replace(/\n/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    // Skip re-render if the text hasn't changed (prevents flicker when controls appear/disappear)
+    if (currentFinnishText === lastDisplayedSubtitleText && displayedSubtitlesWrapper.innerHTML !== "") {
+        return;
     }
+    lastDisplayedSubtitleText = currentFinnishText;
+    clearActiveTranslationSpans();
+    displayedSubtitlesWrapper.innerHTML = "";
+    addContentToDisplayedSubtitlesWrapper(displayedSubtitlesWrapper, finnishTextElements);
 }
 /** @type {HTMLVideoElement|null} */
 let _trackedVideoElement = null;
@@ -746,19 +754,13 @@ if (document.body instanceof Node) {
         subtree: true,
     });
 }
-// Bootstrap: if player already present when extension is injected (live-page case).
-if (document.querySelector('[class^="BottomControlBar__LeftControls"]')) {
-    if (typeof addDualSubExtensionSection === 'function') {
-        addDualSubExtensionSection().catch((error) => {
-            console.error("YleDualSubExtension: Error adding dual sub extension section:", error);
-        });
+// Called from contentscript.js bootstrapContentScript() after all modules and listeners are loaded.
+function bootstrapSubtitleDomIfReady() {
+    const existingVideo = document.querySelector('video');
+    if (existingVideo && existingVideo !== _trackedVideoElement) {
+        _trackedVideoElement = existingVideo;
+        triggerVideoLifecycleInitialization();
     }
-}
-// Bootstrap: if video already present when extension is injected.
-const existingVideo = document.querySelector('video');
-if (existingVideo && existingVideo !== _trackedVideoElement) {
-    _trackedVideoElement = existingVideo;
-    triggerVideoLifecycleInitialization();
 }
 if (typeof window !== 'undefined') {
     window.addEventListener('resize', () => {

@@ -1,40 +1,27 @@
 // ==================================
 // RUNTIME MESSAGE HANDLERS
 // ==================================
-// Listen for messages from popup (extension toggle)
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message.action) {
-        case 'extensionToggled': {
-            extensionEnabled = message.enabled;
-            ControlIntegration._handleExtensionToggle(message.enabled);
+        case 'clearSubtitleMemoryCache': {
+            clearSubtitleTranslationState();
+            sendResponse({ success: true });
+            return false;
+        }
+        case 'clearWordMemoryCache': {
+            wordTranslationCache.clear();
             sendResponse({ success: true });
             return false;
         }
         case 'clearSubtitleCache': {
-            // Clear in-memory subtitle cache immediately.
+            // Clear in-memory subtitle cache immediately (advances session generation).
             clearSubtitleTranslationState();
             // Clear persistent subtitle cache from IndexedDB.
             (async () => {
                 try {
-                    if (!globalDatabaseInstance) {
-                        globalDatabaseInstance = await openDatabase();
-                    }
-                    const transaction = globalDatabaseInstance.transaction(['SubtitlesCache'], 'readwrite');
-                    const store = transaction.objectStore('SubtitlesCache');
-                    const countRequest = store.count();
-                    countRequest.onsuccess = () => {
-                        const count = countRequest.result;
-                        const clearRequest = store.clear();
-                        clearRequest.onsuccess = () => {
-                            sendResponse({ success: true, count });
-                        };
-                        clearRequest.onerror = () => {
-                            sendResponse({ success: false, count: 0 });
-                        };
-                    };
-                    countRequest.onerror = () => {
-                        sendResponse({ success: false, count: 0 });
-                    };
+                    const db = await getDatabase();
+                    const count = await clearAllSubtitles(db);
+                    sendResponse({ success: true, count });
                 }
                 catch (e) {
                     console.error('DualSubExtension: Error clearing subtitle cache:', e);
@@ -44,62 +31,39 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             return true;
         }
         case 'getSubtitleCacheCount': {
-            // Count entries in IndexedDB SubtitlesCache store.
             (async () => {
                 try {
-                    if (!globalDatabaseInstance) {
-                        globalDatabaseInstance = await openDatabase();
-                    }
-                    const transaction = globalDatabaseInstance.transaction(['SubtitlesCache'], 'readonly');
-                    const store = transaction.objectStore('SubtitlesCache');
-                    const countRequest = store.count();
-                    countRequest.onsuccess = () => {
-                        sendResponse({ success: true, count: countRequest.result });
-                    };
-                    countRequest.onerror = () => {
-                        sendResponse({ success: true, count: 0 });
-                    };
+                    const db = await getDatabase();
+                    const count = await countObjectStoreEntries(db, SUBTITLE_CACHE_OBJECT_STORE);
+                    sendResponse({ success: true, count });
                 }
                 catch (e) {
                     console.error('DualSubExtension: Error counting subtitle cache:', e);
-                    sendResponse({ success: true, count: 0 });
+                    sendResponse({ success: false, count: 0 });
                 }
             })();
             return true;
         }
         case 'getWordCacheCount': {
-            // Count entries in IndexedDB WordTranslations store.
             (async () => {
                 try {
-                    if (!globalDatabaseInstance) {
-                        globalDatabaseInstance = await openDatabase();
-                    }
-                    const transaction = globalDatabaseInstance.transaction(['WordTranslations'], 'readonly');
-                    const store = transaction.objectStore('WordTranslations');
-                    const countRequest = store.count();
-                    countRequest.onsuccess = () => {
-                        sendResponse({ success: true, count: countRequest.result });
-                    };
-                    countRequest.onerror = () => {
-                        sendResponse({ success: true, count: 0 });
-                    };
+                    const db = await getDatabase();
+                    const count = await countObjectStoreEntries(db, WORD_TRANSLATION_OBJECT_STORE);
+                    sendResponse({ success: true, count });
                 }
                 catch (e) {
                     console.error('DualSubExtension: Error counting word cache:', e);
-                    sendResponse({ success: true, count: 0 });
+                    sendResponse({ success: false, count: 0 });
                 }
             })();
             return true;
         }
         case 'clearWordCache': {
-            // Clear entries from IndexedDB WordTranslations store.
+            wordTranslationCache.clear();
             (async () => {
                 try {
-                    if (!globalDatabaseInstance) {
-                        globalDatabaseInstance = await openDatabase();
-                    }
-                    const count = await clearAllWordTranslations(globalDatabaseInstance);
-                    wordTranslationCache.clear();
+                    const db = await getDatabase();
+                    const count = await clearAllWordTranslations(db);
                     sendResponse({ success: true, count });
                 }
                 catch (e) {

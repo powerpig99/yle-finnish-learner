@@ -194,11 +194,9 @@ describe('translation queue non-translatable subtitle handling', () => {
         const entry = context.subtitleState.get('.');
         assert.equal(entry?.status, 'success');
         assert.equal(entry?.text, '.');
-        assert.equal(dispatchedEvents.length, 2);
+        assert.equal(dispatchedEvents.length, 1);
         assert.equal(dispatchedEvents[0].type, 'dscTranslationStateChanged');
         assert.equal(dispatchedEvents[0].detail?.key, '.');
-        assert.equal(dispatchedEvents[1].type, 'dscTranslationResolved');
-        assert.equal(dispatchedEvents[1].detail?.key, '.');
     });
 
     test('enqueueTranslation dispatches state change when subtitle enters pending', () => {
@@ -459,7 +457,7 @@ describe('translation queue non-translatable subtitle handling', () => {
         assert.equal(fetchCallCount, 2);
         assert.equal(entry?.status, 'success');
         assert.equal(entry?.text, 'translated:ensimmäinen');
-        assert.equal(dispatchedEvents.length, 3);
+        assert.equal(dispatchedEvents.length, 2);
     });
 
     test('handleBatchTranslation retries echoed original subtitle responses within the same batch run', async () => {
@@ -484,7 +482,7 @@ describe('translation queue non-translatable subtitle handling', () => {
         assert.equal(fetchCallCount, 2);
         assert.equal(entry?.status, 'success');
         assert.equal(entry?.text, 'hello world');
-        assert.equal(dispatchedEvents.length, 3);
+        assert.equal(dispatchedEvents.length, 2);
     });
 
     test('requestVisibleSubtitleTranslation requests missing visible subtitle translation immediately', async () => {
@@ -525,7 +523,7 @@ describe('translation queue non-translatable subtitle handling', () => {
         const entry = context.subtitleState.get(key);
         assert.equal(entry?.status, 'success');
         assert.equal(entry?.text, 'Hi again');
-        assert.equal(dispatchedEvents.length, 3);
+        assert.equal(dispatchedEvents.length, 2);
     });
 
     test('requestVisibleSubtitleTranslation bypasses cooldown for failed subtitle and retries immediately', async () => {
@@ -592,7 +590,7 @@ describe('translation queue non-translatable subtitle handling', () => {
         assert.equal(fetchCallCount, 4);
         assert.equal(entry?.status, 'failed');
         assert.match(entry?.error || '', /batch retry limit reached/);
-        assert.equal(dispatchedEvents.length, 3);
+        assert.equal(dispatchedEvents.length, 2);
         assert.equal(consoleStats.error.length, 0);
         assert.equal(consoleStats.warn.length, 1);
         assert.match(consoleStats.warn[0][0], /Subtitle translation rejected/);

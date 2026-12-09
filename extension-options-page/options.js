@@ -267,6 +267,13 @@ async function refreshCacheCounts() {
   try {
     const response = await chrome.runtime.sendMessage({ action: 'getCacheCounts' });
     if (response && response.success) {
+      if (response.noYleTabOpen) {
+        state.cacheCounts.wordCount = 0;
+        state.cacheCounts.subtitleCount = 0;
+        dom.wordCacheCount.textContent = 'Open YLE tab to view';
+        dom.subtitleCacheCount.textContent = 'Open YLE tab to view';
+        return;
+      }
       state.cacheCounts.wordCount = response.wordCount || 0;
       state.cacheCounts.subtitleCount = response.subtitleCount || 0;
       dom.wordCacheCount.textContent = `${state.cacheCounts.wordCount} entries`;
@@ -277,34 +284,55 @@ async function refreshCacheCounts() {
   }
 }
 
+let storageWriteQueue = Promise.resolve();
+let fontSizeSaveTimer = null;
+
+function enqueueStorageWrite(payload, label) {
+  storageWriteQueue = storageWriteQueue
+    .then(() => chrome.storage.sync.set(payload))
+    .catch((error) => {
+      console.error(`Failed to save ${label}:`, error);
+    });
+  return storageWriteQueue;
+}
+
 async function saveApiKey(providerId, apiKey) {
   if (providerId === 'google') {
     return;
   }
 
   const keyName = `${providerId}ApiKey`;
-  try {
-    await chrome.storage.sync.set({ [keyName]: apiKey });
-  } catch (error) {
-    console.error('Failed to save API key:', error);
-  }
+  await enqueueStorageWrite({ [keyName]: apiKey }, 'API key');
 }
 
-async function clearCacheAndRefresh(action) {
+async function clearCacheAndRefresh(action, button) {
+  if (button && button.disabled) {
+    return;
+  }
+  if (button) {
+    button.disabled = true;
+  }
   try {
     const response = await chrome.runtime.sendMessage({ action });
     if (response && response.success) {
+      if (response.noYleTabOpen) {
+        alert('Please open an YLE Areena tab first so the extension can access and clear its cache.');
+      }
       await refreshCacheCounts();
     } else {
       alert(`Failed to clear: ${response && response.error ? response.error : 'Unknown error'}`);
     }
   } catch (error) {
     alert(`Error: ${error.message}`);
+  } finally {
+    if (button) {
+      button.disabled = false;
+    }
   }
 }
 
 function attachEventListeners() {
-  dom.providerList.addEventListener('change', async (event) => {
+  dom.providerList.addEventListener('change', (event) => {
     const target = event.target;
     if (!(target instanceof HTMLInputElement)) {
       return;
@@ -320,18 +348,18 @@ function attachEventListeners() {
     }
 
     const previousProvider = state.translationProvider;
+    const payload = { translationProvider: nextProvider };
     if (previousProvider !== 'google') {
       const currentInputValue = dom.apiKeyInput.value;
       state.apiKeys[previousProvider] = currentInputValue;
-      await saveApiKey(previousProvider, currentInputValue);
+      payload[`${previousProvider}ApiKey`] = currentInputValue;
     }
 
+    // Update local state and DOM synchronously so rapid radio switches cannot race.
     state.translationProvider = nextProvider;
     updateApiKeySection();
 
-    chrome.storage.sync
-      .set({ translationProvider: nextProvider })
-      .catch((error) => console.error('Failed to save provider:', error));
+    enqueueStorageWrite(payload, 'provider');
   });
 
   dom.apiKeyInput.addEventListener('input', (event) => {
@@ -343,8 +371,11 @@ function attachEventListeners() {
     state.apiKeys[state.translationProvider] = target.value;
   });
 
-  dom.apiKeyInput.addEventListener('blur', async () => {
-    await saveApiKey(state.translationProvider, dom.apiKeyInput.value);
+  dom.apiKeyInput.addEventListener('blur', () => {
+    const currentProvider = state.translationProvider;
+    const currentValue = dom.apiKeyInput.value;
+    state.apiKeys[currentProvider] = currentValue;
+    saveApiKey(currentProvider, currentValue);
   });
 
   dom.geminiModelSelect.addEventListener('change', (event) => {
@@ -362,9 +393,7 @@ function attachEventListeners() {
     const model = getGeminiModelById(selectedModel);
     dom.geminiModelDescription.textContent = model ? model.description : '';
 
-    chrome.storage.sync
-      .set({ geminiModel: selectedModel })
-      .catch((error) => console.error('Failed to save Gemini model:', error));
+    enqueueStorageWrite({ geminiModel: selectedModel }, 'Gemini model');
   });
 
   dom.grokModelInput.addEventListener('blur', () => {
@@ -373,9 +402,7 @@ function attachEventListeners() {
     state.grokModel = normalizedModel;
     dom.grokModelInput.value = normalizedModel;
 
-    chrome.storage.sync
-      .set({ grokModel: normalizedModel })
-      .catch((error) => console.error('Failed to save Grok model:', error));
+    enqueueStorageWrite({ grokModel: normalizedModel }, 'Grok model');
   });
 
   dom.languageSelect.addEventListener('change', (event) => {
@@ -387,9 +414,7 @@ function attachEventListeners() {
     const languageCode = target.value;
     state.targetLanguage = languageCode;
 
-    chrome.storage.sync
-      .set({ targetLanguage: languageCode })
-      .catch((error) => console.error('Failed to save target language:', error));
+    enqueueStorageWrite({ targetLanguage: languageCode }, 'target language');
   });
 
   dom.sizeSlider.addEventListener('input', (event) => {
@@ -407,17 +432,29 @@ function attachEventListeners() {
     state.subtitleFontSize = selectedFontSize;
     updateSliderValue();
 
-    chrome.storage.sync
-      .set({ subtitleFontSize: selectedFontSize })
-      .catch((error) => console.error('Failed to save subtitle font size:', error));
+    if (fontSizeSaveTimer !== null) {
+      clearTimeout(fontSizeSaveTimer);
+    }
+    fontSizeSaveTimer = setTimeout(() => {
+      fontSizeSaveTimer = null;
+      enqueueStorageWrite({ subtitleFontSize: state.subtitleFontSize }, 'subtitle font size');
+    }, 150);
+  });
+
+  dom.sizeSlider.addEventListener('change', () => {
+    if (fontSizeSaveTimer !== null) {
+      clearTimeout(fontSizeSaveTimer);
+      fontSizeSaveTimer = null;
+    }
+    enqueueStorageWrite({ subtitleFontSize: state.subtitleFontSize }, 'subtitle font size');
   });
 
   dom.clearWordCacheButton.addEventListener('click', () => {
-    clearCacheAndRefresh('clearWordCache');
+    clearCacheAndRefresh('clearWordCache', dom.clearWordCacheButton);
   });
 
   dom.clearSubtitleCacheButton.addEventListener('click', () => {
-    clearCacheAndRefresh('clearSubtitleCaches');
+    clearCacheAndRefresh('clearSubtitleCaches', dom.clearSubtitleCacheButton);
   });
 }
 
@@ -497,8 +534,8 @@ async function initializeOptionsPage() {
   buildProviderList();
   buildGeminiModelSelect();
   buildLanguageSelect();
-  attachEventListeners();
   await loadSettings();
+  attachEventListeners();
   await refreshCacheCounts();
 }
 

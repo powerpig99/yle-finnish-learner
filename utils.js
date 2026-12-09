@@ -1,5 +1,87 @@
 const DEFAULT_TARGET_LANGUAGE = 'EN-US';
 
+// Shared authoritative language display names (aligned with extension-options-page/options.js)
+const LANGUAGE_DISPLAY_NAMES = {
+  'EN-US': 'English',
+  'EN-GB': 'English',
+  'VI': 'Vietnamese',
+  'AR': 'Arabic',
+  'BG': 'Bulgarian',
+  'CS': 'Czech',
+  'DA': 'Danish',
+  'DE': 'German',
+  'EL': 'Greek',
+  'ES': 'Spanish',
+  'ES-419': 'Spanish (Latin American)',
+  'ET': 'Estonian',
+  'FI': 'Finnish',
+  'FR': 'French',
+  'HU': 'Hungarian',
+  'ID': 'Indonesian',
+  'IT': 'Italian',
+  'JA': 'Japanese',
+  'KO': 'Korean',
+  'LT': 'Lithuanian',
+  'LV': 'Latvian',
+  'NB': 'Norwegian (Bokmål)',
+  'NL': 'Dutch',
+  'NO': 'Norwegian',
+  'PL': 'Polish',
+  'PT-BR': 'Brazilian Portuguese',
+  'PT-PT': 'Portuguese',
+  'RO': 'Romanian',
+  'RU': 'Russian',
+  'SK': 'Slovak',
+  'SL': 'Slovenian',
+  'SV': 'Swedish',
+  'TR': 'Turkish',
+  'UK': 'Ukrainian',
+  'ZH': 'Chinese',
+  'ZH-HANS': 'Chinese (Simplified)',
+  'ZH-HANT': 'Chinese (Traditional)',
+};
+
+const PROVIDER_API_KEY_FIELDS = {
+  googleCloud: 'googleCloudApiKey',
+  deepl: 'deeplApiKey',
+  claude: 'claudeApiKey',
+  gemini: 'geminiApiKey',
+  grok: 'grokApiKey',
+  kimi: 'kimiApiKey',
+};
+
+/**
+ * Get human-readable language name from code
+ * @param {string} langCode
+ * @returns {string}
+ */
+function getLanguageName(langCode) {
+  if (!langCode || typeof langCode !== 'string') {
+    return '';
+  }
+  return LANGUAGE_DISPLAY_NAMES[langCode] || LANGUAGE_DISPLAY_NAMES[langCode.toUpperCase()] || langCode;
+}
+
+/**
+ * Fetch wrapper with AbortController timeout and guaranteed timer cleanup.
+ * @param {string} url
+ * @param {RequestInit} [options]
+ * @param {number} [timeoutMs=15000]
+ * @returns {Promise<Response>}
+ */
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  if (typeof AbortController === 'undefined' || !(timeoutMs > 0)) {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 // ================================
 // Extension Context Validation
 // ================================
@@ -47,7 +129,32 @@ async function safeStorageGet(keys) {
 }
 
 /**
- * Wrapper for chrome.runtime.sendMessage that handles context invalidation
+ * Wrapper for chrome.storage.sync.set that handles context invalidation
+ * @param {Object} items - Key/value pairs to persist
+ * @returns {Promise<boolean>} - True if saved, false if skipped/failed
+ */
+async function safeStorageSet(items) {
+  if (!isExtensionContextValid()) {
+    return false;
+  }
+  try {
+    await chrome.storage.sync.set(items);
+    return true;
+  } catch (e) {
+    if (e && e.message && e.message.includes('Extension context invalidated')) {
+      extensionContextInvalidated = true;
+      showExtensionInvalidatedToast();
+    } else {
+      console.error('DualSubExtension: Error writing to storage:', e);
+    }
+    return false;
+  }
+}
+
+/**
+ * Wrapper for chrome.runtime.sendMessage that handles context invalidation.
+ * Transient service-worker restarts ("message channel closed", "Receiving end does not exist")
+ * do NOT mark the extension context as permanently invalidated.
  * @param {Object} message - Message to send
  * @returns {Promise<any>} - Response or null if context invalid
  */
@@ -59,8 +166,11 @@ async function safeSendMessage(message) {
   try {
     return await chrome.runtime.sendMessage(message);
   } catch (e) {
-    if (e.message && (e.message.includes('Extension context invalidated') ||
-                      e.message.includes('message channel closed'))) {
+    const errorMessage = e && typeof e.message === 'string' ? e.message : '';
+    const isTrulyInvalidated =
+      errorMessage.includes('Extension context invalidated') ||
+      !isExtensionContextValid();
+    if (isTrulyInvalidated) {
       extensionContextInvalidated = true;
       showExtensionInvalidatedToast();
     }
@@ -76,19 +186,41 @@ let toastShown = false;
 function showExtensionInvalidatedToast() {
   if (toastShown) return;
   // Guard: Don't run in service worker (no document)
-  if (typeof document === 'undefined') return;
+  if (typeof document === 'undefined' || !document.body) return;
   toastShown = true;
 
   const toast = document.createElement('div');
   toast.className = 'dsc-context-toast';
-  toast.innerHTML = `
-    <div class="dsc-context-toast__content">
-      <span class="dsc-context-toast__icon">⚠️</span>
-      <span class="dsc-context-toast__text">Extension updated. Refresh the page to re-enable controls and settings.</span>
-      <button class="dsc-context-toast__refresh" onclick="location.reload()">Refresh</button>
-      <button class="dsc-context-toast__close" onclick="this.parentElement.parentElement.remove()">×</button>
-    </div>
-  `;
+
+  const content = document.createElement('div');
+  content.className = 'dsc-context-toast__content';
+
+  const icon = document.createElement('span');
+  icon.className = 'dsc-context-toast__icon';
+  icon.textContent = '⚠️';
+
+  const text = document.createElement('span');
+  text.className = 'dsc-context-toast__text';
+  text.textContent = 'Extension updated. Refresh the page to re-enable controls and settings.';
+
+  const refreshBtn = document.createElement('button');
+  refreshBtn.type = 'button';
+  refreshBtn.className = 'dsc-context-toast__refresh';
+  refreshBtn.textContent = 'Refresh';
+  refreshBtn.addEventListener('click', () => {
+    location.reload();
+  });
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'dsc-context-toast__close';
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', () => {
+    toast.remove();
+  });
+
+  content.append(icon, text, refreshBtn, closeBtn);
+  toast.appendChild(content);
   document.body.appendChild(toast);
 
   // Auto-remove after 30 seconds
@@ -167,35 +299,42 @@ function getWiktionaryLang(targetLang) {
  * Maps various language codes to ISO 639-1 two-letter codes
  */
 const LANGUAGE_CODE_MAP = {
-  // Common variations
+  // Common variations (ISO 639-1, ISO 639-2/B & 639-2/T, BCP-47, English names)
   'en-us': 'en', 'en-gb': 'en', 'en-au': 'en', 'eng': 'en', 'english': 'en',
   'fi': 'fi', 'fin': 'fi', 'finnish': 'fi', 'suomi': 'fi',
   'sv': 'sv', 'sv-se': 'sv', 'sv-fi': 'sv', 'swe': 'sv', 'swedish': 'sv', 'svenska': 'sv',
-  'de': 'de', 'de-de': 'de', 'de-at': 'de', 'de-ch': 'de', 'deu': 'de', 'german': 'de',
-  'fr': 'fr', 'fr-fr': 'fr', 'fr-ca': 'fr', 'fra': 'fr', 'french': 'fr',
-  'es': 'es', 'es-es': 'es', 'es-mx': 'es', 'spa': 'es', 'spanish': 'es',
+  'de': 'de', 'de-de': 'de', 'de-at': 'de', 'de-ch': 'de', 'deu': 'de', 'ger': 'de', 'german': 'de',
+  'fr': 'fr', 'fr-fr': 'fr', 'fr-ca': 'fr', 'fra': 'fr', 'fre': 'fr', 'french': 'fr',
+  'es': 'es', 'es-es': 'es', 'es-mx': 'es', 'es-419': 'es', 'spa': 'es', 'spanish': 'es',
   'pt': 'pt', 'pt-br': 'pt', 'pt-pt': 'pt', 'por': 'pt', 'portuguese': 'pt',
   'it': 'it', 'it-it': 'it', 'ita': 'it', 'italian': 'it',
-  'nl': 'nl', 'nl-nl': 'nl', 'nl-be': 'nl', 'nld': 'nl', 'dutch': 'nl',
+  'nl': 'nl', 'nl-nl': 'nl', 'nl-be': 'nl', 'nld': 'nl', 'dut': 'nl', 'dutch': 'nl',
   'ru': 'ru', 'ru-ru': 'ru', 'rus': 'ru', 'russian': 'ru',
   'ja': 'ja', 'ja-jp': 'ja', 'jpn': 'ja', 'japanese': 'ja',
   'ko': 'ko', 'ko-kr': 'ko', 'kor': 'ko', 'korean': 'ko',
-  'zh': 'zh', 'zh-cn': 'zh', 'zh-tw': 'zh', 'zh-hans': 'zh', 'zh-hant': 'zh', 'zho': 'zh', 'chinese': 'zh',
+  'zh': 'zh', 'zh-cn': 'zh', 'zh-tw': 'zh', 'zh-hans': 'zh', 'zh-hant': 'zh', 'zho': 'zh', 'chi': 'zh', 'chinese': 'zh',
   'ar': 'ar', 'ar-sa': 'ar', 'ara': 'ar', 'arabic': 'ar',
+  'bg': 'bg', 'bul': 'bg', 'bulgarian': 'bg',
+  'et': 'et', 'est': 'et', 'estonian': 'et',
   'hi': 'hi', 'hi-in': 'hi', 'hin': 'hi', 'hindi': 'hi',
-  'no': 'no', 'nb': 'no', 'nn': 'no', 'nor': 'no', 'norwegian': 'no',
+  'no': 'no', 'nb': 'no', 'nn': 'no', 'nor': 'no', 'nob': 'no', 'nno': 'no', 'norwegian': 'no',
   'da': 'da', 'da-dk': 'da', 'dan': 'da', 'danish': 'da',
   'pl': 'pl', 'pl-pl': 'pl', 'pol': 'pl', 'polish': 'pl',
   'tr': 'tr', 'tr-tr': 'tr', 'tur': 'tr', 'turkish': 'tr',
   'uk': 'uk', 'uk-ua': 'uk', 'ukr': 'uk', 'ukrainian': 'uk',
-  'el': 'el', 'el-gr': 'el', 'ell': 'el', 'greek': 'el',
-  'cs': 'cs', 'cs-cz': 'cs', 'ces': 'cs', 'czech': 'cs',
-  'ro': 'ro', 'ro-ro': 'ro', 'ron': 'ro', 'romanian': 'ro',
+  'el': 'el', 'el-gr': 'el', 'ell': 'el', 'gre': 'el', 'greek': 'el',
+  'cs': 'cs', 'cs-cz': 'cs', 'ces': 'cs', 'cze': 'cs', 'czech': 'cs',
+  'lt': 'lt', 'lit': 'lt', 'lithuanian': 'lt',
+  'lv': 'lv', 'lav': 'lv', 'latvian': 'lv',
+  'ro': 'ro', 'ro-ro': 'ro', 'ron': 'ro', 'rum': 'ro', 'romanian': 'ro',
   'hu': 'hu', 'hu-hu': 'hu', 'hun': 'hu', 'hungarian': 'hu',
+  'sk': 'sk', 'slk': 'sk', 'slo': 'sk', 'slovak': 'sk',
+  'sl': 'sl', 'slv': 'sl', 'slovenian': 'sl',
+  'se': 'se', 'sme': 'se', 'smi': 'se',
   'th': 'th', 'th-th': 'th', 'tha': 'th', 'thai': 'th',
   'vi': 'vi', 'vi-vn': 'vi', 'vie': 'vi', 'vietnamese': 'vi',
   'id': 'id', 'id-id': 'id', 'ind': 'id', 'indonesian': 'id',
-  'ms': 'ms', 'ms-my': 'ms', 'msa': 'ms', 'malay': 'ms',
+  'ms': 'ms', 'ms-my': 'ms', 'msa': 'ms', 'may': 'ms', 'malay': 'ms',
   'he': 'he', 'he-il': 'he', 'heb': 'he', 'hebrew': 'he', 'iw': 'he'
 };
 
@@ -233,73 +372,14 @@ function normalizeLanguageCode(langCode) {
 }
 
 /**
- * Get the effective target language using cascade:
- * 1. User-configured target language (from storage)
- * 2. Browser/interface language (navigator.language)
- * 3. Fallback to 'en'
- *
- * @returns {Promise<string>} - Normalized target language code
- */
-async function getEffectiveTargetLanguage() {
-  try {
-    // 1. Check user-configured target language
-    const storageSyncInformation = await chrome.storage.sync.get('targetLanguage');
-    if (
-      storageSyncInformation &&
-      typeof storageSyncInformation.targetLanguage === 'string' &&
-      storageSyncInformation.targetLanguage
-    ) {
-      return normalizeLanguageCode(storageSyncInformation.targetLanguage);
-    }
-
-    // 2. Try navigator.language (browser's interface language)
-    if (typeof navigator !== 'undefined' && navigator.language) {
-      return normalizeLanguageCode(navigator.language);
-    }
-
-    // 3. Default fallback
-    return 'en';
-  } catch (error) {
-    console.warn('DualSubExtension: Error getting effective target language:', error);
-    return 'en';
-  }
-}
-
-/**
  * Save extension enabled state to storage
  * @param {boolean} enabled - Whether the extension should be enabled
  * @returns {Promise<void>}
  */
 async function saveExtensionEnabledToStorage(enabled) {
-  try {
-    await chrome.storage.sync.set({ extensionEnabled: enabled });
-  } catch (error) {
-    console.error('DualSubExtension: Error saving extension enabled state:', error);
-  }
+  await safeStorageSet({ extensionEnabled: enabled });
 }
 
 // ================================
 // End Language Detection Utilities
 // ================================
-
-/**
- * Load all information
- * @returns {Promise<string>} return target language code (e.g., 'EN-US')
- */
-async function loadTargetLanguageFromChromeStorageSync() {
-  try {
-    const storageSyncInformation = await chrome.storage.sync.get("targetLanguage");
-    if (!storageSyncInformation || typeof storageSyncInformation !== 'object') {
-      return DEFAULT_TARGET_LANGUAGE;
-    }
-
-    if (storageSyncInformation.targetLanguage &&
-      typeof storageSyncInformation.targetLanguage === 'string') {
-      return storageSyncInformation.targetLanguage;
-    }
-    return DEFAULT_TARGET_LANGUAGE;
-  } catch (error) {
-    console.error('YleDualSubExtension: Error loading application settings (to get target language) from storage:', error);
-    return DEFAULT_TARGET_LANGUAGE;
-  }
-}

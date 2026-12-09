@@ -85,8 +85,9 @@ document.addEventListener('touchstart', () => {
         clearTimeout(cursorActivityTimer);
     cursorActivityTimer = setTimeout(hideCursor, MOUSE_HIDE_DELAY);
 }, { passive: true });
-// Start with controls and cursor hidden
-setTimeout(() => { hideYleControls(); hideCursor(); }, 1000);
+// Start with controls and cursor hidden unless user activity cancels these timers first
+mouseActivityTimer = setTimeout(hideYleControls, 1000);
+cursorActivityTimer = setTimeout(hideCursor, 1000);
 /**
  * Focus the video/player to enable keyboard controls
  */
@@ -128,7 +129,7 @@ function focusVideo() {
 // Focus video after clicking on any control bar element (extension or YLE)
 document.addEventListener('click', (e) => {
     const target = e.target;
-    if (!target)
+    if (!(target instanceof Element))
         return;
     // Don't focus video when interacting with dropdowns/selects - wait for change event
     if (target.tagName === 'SELECT' || target.tagName === 'OPTION' || target.closest('select')) {
@@ -192,11 +193,21 @@ document.addEventListener('click', (e) => {
 // ==================================
 function renderCurrentSubtitleImmediately(originalSubtitlesWrapper) {
     const displayedSubtitlesWrapper = createAndPositionDisplayedSubtitlesWrapper(originalSubtitlesWrapper);
+    clearActiveTranslationSpans();
     displayedSubtitlesWrapper.innerHTML = '';
     displayedSubtitlesWrapper.style.display = 'flex';
     const originalSubtitleElements = getSubtitleTextElements(originalSubtitlesWrapper);
     if (originalSubtitleElements.length > 0) {
+        lastDisplayedSubtitleText = Array.from(originalSubtitleElements)
+            .map((el) => (el.textContent || ''))
+            .join(' ')
+            .replace(/\n/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
         addContentToDisplayedSubtitlesWrapper(displayedSubtitlesWrapper, originalSubtitleElements);
+    }
+    else {
+        lastDisplayedSubtitleText = '';
     }
 }
 // SECTION: UNIFIED CONTROL PANEL EVENT LISTENERS
@@ -211,6 +222,11 @@ document.addEventListener('dscDualSubToggle', (e) => {
         if (originalSubtitlesWrapper) {
             originalSubtitlesWrapper.classList.add('dsc-original-hidden');
             renderCurrentSubtitleImmediately(originalSubtitlesWrapper);
+        }
+        if (fullSubtitles.length > 0 && shouldTranslate() && typeof handleBatchTranslation === 'function') {
+            handleBatchTranslation(fullSubtitles).catch((error) => {
+                console.error('YleDualSubExtension: Error starting batch translation after dual sub enable:', error);
+            });
         }
     }
     else {
@@ -240,10 +256,6 @@ document.addEventListener('dscSpeedChange', (e) => {
     const { speed } = e.detail;
     playbackSpeed = speed;
 });
-document.addEventListener('dscSourceLangChange', () => {
-    // Clear translations when language changes
-    clearSubtitleTranslationState();
-});
 document.addEventListener('dscRetrySubtitleTranslation', (e) => {
     const subtitleText = e?.detail?.subtitleText;
     if (typeof requestManualSubtitleRetranslation !== 'function') {
@@ -257,12 +269,28 @@ document.addEventListener('dscRetrySubtitleTranslation', (e) => {
 document.addEventListener('dscTargetLanguageChanged', () => {
     // Drop in-memory translations from previous target language.
     clearSubtitleTranslationState();
-    const originalSubtitlesWrapper = getNativeSubtitlesWrapper();
-    if (!originalSubtitlesWrapper) {
-        return;
-    }
-    // Re-render current subtitle immediately, then let queue fetch new-language translations.
-    renderCurrentSubtitleImmediately(originalSubtitlesWrapper);
+    const generationAfterClear = getCurrentTranslationSessionGeneration();
+    const movieToHydrate = currentMovieName || (typeof getVideoTitle === 'function' ? getVideoTitle() : null);
+    const hydratePromise = (movieToHydrate && typeof loadMovieCacheAndUpdateMetadata === 'function')
+        ? loadMovieCacheAndUpdateMetadata(movieToHydrate).catch((error) => {
+            console.error('YleDualSubExtension: Error loading cache for new target language:', error);
+        })
+        : Promise.resolve();
+
+    hydratePromise.then(() => {
+        if (!isCurrentTranslationSessionGeneration(generationAfterClear)) {
+            return;
+        }
+        const originalSubtitlesWrapper = getNativeSubtitlesWrapper();
+        if (originalSubtitlesWrapper && extensionEnabled) {
+            renderCurrentSubtitleImmediately(originalSubtitlesWrapper);
+        }
+        if (fullSubtitles.length > 0 && shouldTranslate() && typeof handleBatchTranslation === 'function') {
+            handleBatchTranslation(fullSubtitles).catch((error) => {
+                console.error('YleDualSubExtension: Error translating subtitles for new target language:', error);
+            });
+        }
+    });
 });
 // Handle extension toggle from control panel
 // Simplified: no auto-sync, user controls everything
@@ -273,11 +301,8 @@ document.addEventListener('dscExtensionToggle', (e) => {
     if (!enabled) {
         // Clear any pending auto-pause timer
         clearAutoPause();
-        // Hide extension's subtitle overlay
-        const extensionOverlay = document.getElementById('dual-sub-overlay');
-        if (extensionOverlay) {
-            extensionOverlay.style.display = 'none';
-        }
+        clearActiveTranslationSpans();
+        lastDisplayedSubtitleText = '';
         const displayedSubtitlesWrapper = document.getElementById('displayed-subtitles-wrapper');
         if (displayedSubtitlesWrapper) {
             displayedSubtitlesWrapper.style.display = 'none';
@@ -289,12 +314,6 @@ document.addEventListener('dscExtensionToggle', (e) => {
         }
     }
     else {
-        // When extension is enabled, show our overlay and hide native captions
-        const extensionOverlay = document.getElementById('dual-sub-overlay');
-        if (extensionOverlay) {
-            // Restore flex display explicitly to maintain positioning
-            extensionOverlay.style.display = 'flex';
-        }
         const displayedSubtitlesWrapper = document.getElementById('displayed-subtitles-wrapper');
         if (displayedSubtitlesWrapper) {
             displayedSubtitlesWrapper.style.display = 'flex';
@@ -309,22 +328,35 @@ document.addEventListener('dscExtensionToggle', (e) => {
         if (autoPauseEnabled) {
             scheduleAutoPause();
         }
+        if (fullSubtitles.length > 0 && shouldTranslate() && typeof handleBatchTranslation === 'function') {
+            handleBatchTranslation(fullSubtitles).catch((error) => {
+                console.error('YleDualSubExtension: Error starting batch translation on extension enable:', error);
+            });
+        }
     }
 });
 // Handle source language change from control integration
-// Simplified: no auto-sync, just update detectedSourceLanguage
 document.addEventListener('dscSourceLanguageChanged', (e) => {
     const { sourceLanguage } = e.detail;
-    // Only update detectedSourceLanguage if new value is not null
-    if (sourceLanguage !== null) {
-        detectedSourceLanguage = sourceLanguage;
-    }
+    detectedSourceLanguage = sourceLanguage ?? null;
 });
-// Listen for source language detection from YLE adapter
+// Listen for authoritative source language from active video.textTracks
 document.addEventListener('yleSourceLanguageDetected', (e) => {
     const { language } = e.detail;
-    detectedSourceLanguage = language;
-    ControlIntegration.setSourceLanguage(language);
+    const previousLanguage = detectedSourceLanguage;
+    detectedSourceLanguage = language ?? null;
+    ControlIntegration.setSourceLanguage(detectedSourceLanguage);
+    if (previousLanguage !== detectedSourceLanguage && extensionEnabled) {
+        const originalSubtitlesWrapper = getNativeSubtitlesWrapper();
+        if (originalSubtitlesWrapper && dualSubEnabled) {
+            renderCurrentSubtitleImmediately(originalSubtitlesWrapper);
+        }
+        if (fullSubtitles.length > 0 && shouldTranslate() && typeof handleBatchTranslation === 'function') {
+            handleBatchTranslation(fullSubtitles).catch((error) => {
+                console.error('YleDualSubExtension: Error starting batch translation after source language update:', error);
+            });
+        }
+    }
 });
 // Handle YLE native captions toggle (when user disables subtitles via YLE menu)
 document.addEventListener('yleNativeCaptionsToggled', (e) => {

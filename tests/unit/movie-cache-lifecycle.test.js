@@ -54,6 +54,7 @@ function buildHarness({
 } = {}) {
     const setSubtitlesCalls = [];
     const upsertMovieMetadataCalls = [];
+    const stateChangeKeys = [];
     const subtitleState = new Map();
     const now = Date.now();
     let translationGeneration = 0;
@@ -67,6 +68,9 @@ function buildHarness({
         getVideoTitle: () => resolvedMovieTitle,
         getCurrentTranslationSessionGeneration: () => translationGeneration,
         isCurrentTranslationSessionGeneration: (generation) => generation === translationGeneration,
+        dispatchTranslationStateChanged: (key) => {
+            stateChangeKeys.push(key);
+        },
         ControlIntegration: {
             setSubtitles: (subtitles) => {
                 setSubtitlesCalls.push(Array.isArray(subtitles) ? subtitles.map((sub) => ({ ...sub })) : subtitles);
@@ -94,6 +98,7 @@ globalThis.__api = { loadMovieCacheAndUpdateMetadata };
         setSubtitlesCalls,
         subtitleState,
         upsertMovieMetadataCalls,
+        stateChangeKeys,
         setGeneration: (nextGeneration) => {
             translationGeneration = nextGeneration;
         },
@@ -172,5 +177,39 @@ describe('loadMovieCacheAndUpdateMetadata lifecycle', () => {
         assert.equal(harness.context.currentMovieName, 'movie-b');
         assert.equal(harness.subtitleState.size, 0);
         assert.equal(harness.upsertMovieMetadataCalls.length, 0);
+    });
+
+    test('dispatches state-change notifications on cache hydration and drops stale targetLanguage loads', async () => {
+        const hydrated = buildHarness({
+            currentMovieName: 'movie-a',
+            providedMovieName: 'movie-a',
+            loadSubtitlesByMovieNameImpl: async () => [{
+                originalText: 'Hei maailma',
+                translatedText: 'Hello world',
+            }],
+        });
+
+        await hydrated.invoke();
+        assert.equal(hydrated.subtitleState.get('hei maailma')?.text, 'Hello world');
+        assert.deepEqual(hydrated.stateChangeKeys, ['hei maailma']);
+
+        let resolveSlowLoad;
+        const staleLang = buildHarness({
+            currentMovieName: 'movie-a',
+            providedMovieName: 'movie-a',
+            loadSubtitlesByMovieNameImpl: async () => await new Promise((resolve) => {
+                resolveSlowLoad = resolve;
+            }),
+        });
+        const pending = staleLang.invoke();
+        for (let i = 0; i < 5 && typeof resolveSlowLoad !== 'function'; i++) {
+            await Promise.resolve();
+        }
+        staleLang.context.targetLanguage = 'ZH-HANS';
+        resolveSlowLoad([{ originalText: 'Hei maailma', translatedText: 'Hello world' }]);
+        await pending;
+
+        assert.equal(staleLang.subtitleState.size, 0);
+        assert.equal(staleLang.stateChangeKeys.length, 0);
     });
 });

@@ -10,7 +10,6 @@ document.getElementById("setupLink").addEventListener("click", (e) => {
 // Extension toggle functionality
 const extensionToggle = document.getElementById("extension-enabled-toggle");
 const extensionStatus = document.getElementById("extension-status");
-const YLE_TAB_URL_PATTERN = 'https://areena.yle.fi/*';
 
 /**
  * Update the status display based on current state
@@ -43,35 +42,14 @@ async function loadInitialState() {
   }
 }
 
-// Handle toggle changes
-extensionToggle.addEventListener("change", async (e) => {
+// Handle toggle changes via chrome.storage.sync (single authoritative trigger across all YLE tabs)
+extensionToggle.addEventListener("change", (e) => {
   const enabled = e.target.checked;
+  updateStatusDisplay(enabled);
 
-  try {
-    // Save to storage
-    await chrome.storage.sync.set({ extensionEnabled: enabled });
-
-    // Update UI immediately
-    updateStatusDisplay(enabled);
-
-    // Send message to YLE tabs with content script
-    const tabs = await chrome.tabs.query({ url: [YLE_TAB_URL_PATTERN] });
-    for (const tab of tabs) {
-      if (typeof tab.id !== 'number') {
-        continue;
-      }
-      try {
-        await chrome.tabs.sendMessage(tab.id, {
-          action: 'extensionToggled',
-          enabled: enabled
-        });
-      } catch (err) {
-        // Tab doesn't have content script - ignore
-      }
-    }
-  } catch (error) {
-    console.error('Error saving extension state:', error);
-  }
+  chrome.storage.sync
+    .set({ extensionEnabled: enabled })
+    .catch((error) => console.error('Error saving extension state:', error));
 });
 
 // Listen for storage changes (cross-tab sync)

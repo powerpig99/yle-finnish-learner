@@ -170,11 +170,11 @@ class ControlKeyboard {
    * @param {KeyboardEvent} event
    */
   _handleKeyUp(event) {
-    if (!this.config.enabled) return;
-    if (this._isInputElement(event)) return;
-
     const guardKey = event.code || event.key;
     this._pressedKeys.delete(guardKey);
+
+    if (!this.config.enabled) return;
+    if (this._isInputElement(event)) return;
 
     if (!this._shouldHandleKey(event)) return;
 

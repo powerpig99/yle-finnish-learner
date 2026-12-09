@@ -6,7 +6,6 @@ const TRANSLATION_RETRY_DELAY_MS = 1000;
 
 function isServiceWorkerRecoverableError(errorMsg) {
     return errorMsg.includes('message channel closed') ||
-        errorMsg.includes('Extension context invalidated') ||
         errorMsg.includes('Receiving end does not exist');
 }
 
@@ -15,12 +14,15 @@ async function sendTranslationMessageWithRetry(action, data, errorContext) {
         try {
             const response = await safeSendMessage({ action, data });
             if (response === null) {
+                if (!isExtensionContextValid()) {
+                    return [false, 'Extension context invalidated'];
+                }
                 if (attempt < TRANSLATION_MAX_RETRIES - 1) {
                     console.warn(`YleDualSubExtension: Service worker not responding, retrying in ${TRANSLATION_RETRY_DELAY_MS}ms (attempt ${attempt + 1}/${TRANSLATION_MAX_RETRIES})`);
                     await sleep(TRANSLATION_RETRY_DELAY_MS);
                     continue;
                 }
-                return [false, 'Extension context invalidated'];
+                return [false, 'Service worker did not respond'];
             }
             return response;
         }
@@ -41,12 +43,26 @@ async function sendTranslationMessageWithRetry(action, data, errorContext) {
 /**
  * Fetch batch translation with context from background script
  * @param {Array<string>} texts - Texts to translate
+ * @param {string} [overrideTargetLanguage] - Explicit target language snapshot
  * @returns {Promise<[true, Array<string>]|[false, string]>}
  */
-async function fetchBatchTranslation(texts) {
+async function fetchBatchTranslation(texts, overrideTargetLanguage = targetLanguage) {
     return sendTranslationMessageWithRetry(
         'fetchBatchTranslation',
-        { texts, targetLanguage, isContextual: true },
+        { texts, targetLanguage: overrideTargetLanguage, isContextual: true },
         'batch translation request'
+    );
+}
+
+/**
+ * Fetch single word translation with subtitle context from background script
+ * @param {Object} data
+ * @returns {Promise<[true, string]|[false, string]>}
+ */
+async function fetchWordTranslationWithContext(data) {
+    return sendTranslationMessageWithRetry(
+        'translateWordWithContext',
+        data,
+        'word translation request'
     );
 }

@@ -18,7 +18,6 @@ zip -r "$OUTPUT_FILE" \
   content/runtime-messages.js \
   database.js \
   utils.js \
-  inject.js \
   styles.css \
   popup.html \
   popup.js \

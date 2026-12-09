@@ -23,6 +23,15 @@ const ControlIntegration = {
   /** @type {boolean} */
   _userExtensionEnabled: true,
 
+  /** @type {boolean} */
+  _hasLiveCaptionsEvent: false,
+
+  /** @type {boolean} */
+  _hasLiveSourceLanguageEvent: false,
+
+  /** @type {boolean} */
+  _hasLiveUserExtensionEvent: false,
+
   /** @type {Object} */
   _state: {
     dualSubEnabled: false,
@@ -43,18 +52,7 @@ const ControlIntegration = {
    */
   async init(options = {}) {
     if (this._initPromise) {
-      const panel = await this._initPromise;
-      this._applyInitOptions(options);
-      this.updateState({
-        dualSubEnabled: this._state.dualSubEnabled,
-        autoPauseEnabled: this._state.autoPauseEnabled,
-        playbackSpeed: this._state.playbackSpeed,
-        sourceLanguage: this._state.sourceLanguage,
-        targetLanguage: this._state.targetLanguage,
-        extensionEnabled: this._userExtensionEnabled,
-        ccEnabled: this._captionsEnabled
-      });
-      return panel;
+      return await this._initPromise;
     }
 
     this._initPromise = (async () => {
@@ -78,6 +76,8 @@ const ControlIntegration = {
             targetLanguage: this._state.targetLanguage,
             extensionEnabled: this._state.extensionEnabled,
             ccEnabled: this._captionsEnabled,
+            showWarning: !!this._state.showWarning,
+            warningMessage: this._state.warningMessage || '',
             availableLanguages: options.availableLanguages || []
           },
           callbacks: {
@@ -88,7 +88,6 @@ const ControlIntegration = {
             onRepeatSubtitle: this._handleRepeatSubtitle.bind(this),
             onRetrySubtitleTranslation: this._handleRetrySubtitleTranslation.bind(this),
             onSpeedChange: this._handleSpeedChange.bind(this),
-            onSourceLangChange: this._handleSourceLangChange.bind(this),
             onSettingsClick: this._handleSettingsClick.bind(this),
             onPlayPause: this._handlePlayPause.bind(this),
             onDownloadAudio: this._handleDownloadAudio.bind(this),
@@ -103,7 +102,9 @@ const ControlIntegration = {
           sourceLanguage: this._state.sourceLanguage,
           targetLanguage: this._state.targetLanguage,
           extensionEnabled: this._state.extensionEnabled,
-          ccEnabled: this._captionsEnabled
+          ccEnabled: this._captionsEnabled,
+          showWarning: !!this._state.showWarning,
+          warningMessage: this._state.warningMessage || ''
         });
       }
 
@@ -233,15 +234,23 @@ const ControlIntegration = {
       if (typeof result.playbackSpeed === 'number') {
         this._state.playbackSpeed = result.playbackSpeed;
       }
-      if (result.sourceLanguage) {
+      if (!this._hasLiveSourceLanguageEvent && result.sourceLanguage) {
         this._state.sourceLanguage = result.sourceLanguage;
       }
-      // Load extensionEnabled (default to true)
-      this._userExtensionEnabled = result.extensionEnabled !== false;
+      // Load extensionEnabled (default to true) unless already updated by a live event
+      if (!this._hasLiveUserExtensionEvent) {
+        this._userExtensionEnabled = result.extensionEnabled !== false;
+      }
       this._state.extensionEnabled = this._userExtensionEnabled && this._captionsEnabled;
 
-      // Load effective target language
-      this._state.targetLanguage = await getEffectiveTargetLanguage();
+      // Resolve effective target language from the same storage read (no redundant roundtrip)
+      if (typeof result.targetLanguage === 'string' && result.targetLanguage) {
+        this._state.targetLanguage = normalizeLanguageCode(result.targetLanguage);
+      } else if (typeof navigator !== 'undefined' && navigator.language) {
+        this._state.targetLanguage = normalizeLanguageCode(navigator.language);
+      } else {
+        this._state.targetLanguage = 'en';
+      }
     } catch (e) {
       // Check if this is an extension context invalidation error
       if (e.message && e.message.includes('Extension context invalidated')) {
@@ -257,6 +266,7 @@ const ControlIntegration = {
    * @param {boolean} enabled - Whether CC is ON
    */
   setCaptionsEnabled(enabled) {
+    this._hasLiveCaptionsEvent = true;
     const previousEffective = this._state.extensionEnabled;
     this._captionsEnabled = enabled;
     this._state.extensionEnabled = this._userExtensionEnabled && this._captionsEnabled;
@@ -281,17 +291,17 @@ const ControlIntegration = {
   },
 
   /**
-   * Handle extension toggle (manual on/off)
-   * Simplified: no prerequisites, user controls everything
-   * @param {boolean} enabled - Whether extension should be enabled
+   * Single authoritative transition for user-controlled extension enable/disable.
+   * Updates panel UI and dispatches dscExtensionToggle synchronously before persisting.
+   * @param {boolean} enabled - User preference for extension enabled
+   * @param {{persist?: boolean}} [options]
    */
-  async _handleExtensionToggle(enabled) {
+  setUserExtensionEnabled(enabled, { persist = true } = {}) {
+    this._hasLiveUserExtensionEvent = true;
+    const previousEffective = this._state.extensionEnabled;
     this._userExtensionEnabled = enabled;
     this._state.extensionEnabled = this._userExtensionEnabled && this._captionsEnabled;
 
-    await saveExtensionEnabledToStorage(enabled);
-
-    // Update panel UI if mounted
     if (this._panel) {
       this._panel.updateState({
         extensionEnabled: this._state.extensionEnabled,
@@ -299,33 +309,48 @@ const ControlIntegration = {
       });
     }
 
-    // Dispatch event for contentscript.js to handle
-    document.dispatchEvent(new CustomEvent('dscExtensionToggle', {
-      detail: {
-        enabled: this._state.extensionEnabled,
-        dualSubEnabled: this._state.dualSubEnabled
-      }
-    }));
+    if (previousEffective !== this._state.extensionEnabled || persist) {
+      document.dispatchEvent(new CustomEvent('dscExtensionToggle', {
+        detail: {
+          enabled: this._state.extensionEnabled,
+          dualSubEnabled: this._state.dualSubEnabled
+        }
+      }));
+    }
 
+    if (persist) {
+      saveExtensionEnabledToStorage(enabled);
+    }
   },
 
   /**
-   * Merge init options into state while preserving user preference semantics.
+   * Handle extension toggle from control panel switch
+   * @param {boolean} enabled - Whether extension should be enabled
+   */
+  _handleExtensionToggle(enabled) {
+    this.setUserExtensionEnabled(enabled, { persist: true });
+  },
+
+  /**
+   * Merge init options into state while preserving live events received during async init.
    * @param {Object} options
    * @private
    */
   _applyInitOptions(options = {}) {
-    if (typeof options.captionsEnabled === 'boolean') {
+    if (!this._hasLiveCaptionsEvent && typeof options.captionsEnabled === 'boolean') {
       this._captionsEnabled = options.captionsEnabled;
     }
 
-    if (typeof options.extensionEnabled === 'boolean') {
+    if (!this._hasLiveUserExtensionEvent && typeof options.extensionEnabled === 'boolean') {
       this._userExtensionEnabled = options.extensionEnabled;
     }
 
     const stateUpdates = { ...options };
     delete stateUpdates.captionsEnabled;
     delete stateUpdates.extensionEnabled;
+    if (this._hasLiveSourceLanguageEvent) {
+      delete stateUpdates.sourceLanguage;
+    }
     Object.assign(this._state, stateUpdates);
 
     this._state.extensionEnabled = this._userExtensionEnabled && this._captionsEnabled;
@@ -337,6 +362,7 @@ const ControlIntegration = {
    * @param {string} langCode - Detected language code
    */
   setSourceLanguage(langCode) {
+    this._hasLiveSourceLanguageEvent = true;
     // Handle null explicitly - it means "no subtitles available"
     let normalized = null;
     if (langCode !== null && langCode !== undefined) {
@@ -392,7 +418,11 @@ const ControlIntegration = {
     this._state.dualSubEnabled = enabled;
 
     // Save preference
-    chrome.storage.sync.set({ dualSubEnabled: enabled });
+    if (typeof safeStorageSet === 'function') {
+      safeStorageSet({ dualSubEnabled: enabled });
+    } else {
+      Promise.resolve(chrome.storage.sync.set({ dualSubEnabled: enabled })).catch(() => {});
+    }
 
     // Dispatch event for contentscript.js to handle
     document.dispatchEvent(new CustomEvent('dscDualSubToggle', {
@@ -410,7 +440,11 @@ const ControlIntegration = {
     this._state.autoPauseEnabled = enabled;
 
     // Save preference
-    chrome.storage.sync.set({ autoPauseEnabled: enabled });
+    if (typeof safeStorageSet === 'function') {
+      safeStorageSet({ autoPauseEnabled: enabled });
+    } else {
+      Promise.resolve(chrome.storage.sync.set({ autoPauseEnabled: enabled })).catch(() => {});
+    }
 
     // Dispatch event for contentscript.js
     document.dispatchEvent(new CustomEvent('dscAutoPauseToggle', {
@@ -463,30 +497,16 @@ const ControlIntegration = {
     ControlActions.setPlaybackSpeed(speed);
 
     // Save preference
-    chrome.storage.sync.set({ playbackSpeed: speed });
+    if (typeof safeStorageSet === 'function') {
+      safeStorageSet({ playbackSpeed: speed });
+    } else {
+      Promise.resolve(chrome.storage.sync.set({ playbackSpeed: speed })).catch(() => {});
+    }
 
     // Dispatch event for contentscript.js
     document.dispatchEvent(new CustomEvent('dscSpeedChange', {
       detail: { speed }
     }));
-  },
-
-  /**
-   * Handle source language change
-   * @param {string} lang
-   * @private
-   */
-  _handleSourceLangChange(lang) {
-    this._state.sourceLanguage = lang;
-
-    // Save preference
-    chrome.storage.sync.set({ sourceLanguage: lang });
-
-    // Dispatch event for contentscript.js
-    document.dispatchEvent(new CustomEvent('dscSourceLangChange', {
-      detail: { language: lang }
-    }));
-
   },
 
   /**
@@ -510,9 +530,13 @@ const ControlIntegration = {
    * @private
    */
   async _handleDownloadAudio() {
+    // Ignore while post-processing a finished capture
+    if (typeof ScreenRecorder.isProcessing === 'function' && ScreenRecorder.isProcessing()) {
+      return;
+    }
 
     // YLE uses DRM protection - use screen recording
-    // Check if already recording - if so, stop it (toggle behavior)
+    // Check if already recording (or awaiting permission) - if so, stop/cancel it
     if (ScreenRecorder.isRecording()) {
       ScreenRecorder.stopRecording();
       return;
@@ -539,75 +563,64 @@ const ControlIntegration = {
     // NOTE: On YLE, we cannot show any modal as it closes the video overlay
     // The browser's native screen share dialog will appear instead
 
-    // Track when recording starts in the video timeline
-    const recordingStartTime = video.currentTime;
+    // Updated once MediaRecorder actually begins after the share picker closes
+    let recordingStartTime = video.currentTime;
 
-    try {
-      await ScreenRecorder.startRecording({
-        expectedDuration: video.duration,
-        onProgress: (currentTime, totalTime, percent) => {
-          // Only show progress UI once recording has started
-          // By this point the browser's native dialog has been handled
-          this._showYLERecordingProgress(currentTime, totalTime, percent);
-        },
-        onComplete: async (blob) => {
-          const recordingEndTime = video.currentTime;
+    await ScreenRecorder.startRecording({
+      expectedDuration: video.duration,
+      onStarted: () => {
+        recordingStartTime = video.currentTime;
+      },
+      onProgress: (currentTime, totalTime, percent) => {
+        // Only show progress UI once recording has started
+        // By this point the browser's native dialog has been handled
+        this._showYLERecordingProgress(currentTime, totalTime, percent);
+      },
+      onComplete: async (blob) => {
+        const recordingEndTime = video.currentTime;
 
-          // Show processing status
-          this._showYLEProcessingStatus('Extracting speech audio...');
+        // Show processing status
+        this._showYLEProcessingStatus('Extracting speech audio...');
 
-          // Get speech segments adjusted for recording time
-          let speechSegments = null;
-          if (this._subtitles && this._subtitles.length > 0) {
-            const allSegments = AudioFilters.filterSpeechSegments(this._subtitles);
-            speechSegments = allSegments
-              .filter(seg => seg.startTime >= recordingStartTime && seg.startTime < recordingEndTime)
-              .map(seg => ({
-                ...seg,
-                startTime: seg.startTime - recordingStartTime,
-                endTime: Math.min(seg.endTime, recordingEndTime) - recordingStartTime
-              }));
-          }
-
-          // Automatically extract speech-only MP3 (no modal)
-          try {
-            await ScreenRecorder.extractSpeechAudio(blob, speechSegments, {
-              onProgress: (currentTime, totalTime, percent, phase) => {
-                const status = phase === 'encoding' ? 'Encoding MP3...' : 'Extracting speech...';
-                this._showYLEProcessingStatus(`${status} ${Math.round(percent)}%`);
-              },
-              onComplete: async (mp3Blob) => {
-                this._hideYLERecordingUI();
-                const filename = this._generateFilename();
-                await this._downloadBlob(mp3Blob, filename);
-              },
-              onError: (error) => {
-                this._hideYLERecordingUI();
-                console.error('DualSubExtension: Extraction failed:', error);
-              }
-            });
-          } catch (error) {
-            this._hideYLERecordingUI();
-            console.error('DualSubExtension: Extraction error:', error);
-          }
-        },
-        onError: (error) => {
-          this._hideYLERecordingUI();
-          if (!error.message.includes('cancelled') && !error.message.includes('denied')) {
-            // Only show error after recording attempt (video may already be closed)
-            console.error('DualSubExtension: Screen recording error:', error.message);
-            alert(error.message);
-          }
+        // Get speech segments adjusted for recording time
+        let speechSegments = null;
+        if (this._subtitles && this._subtitles.length > 0 && recordingEndTime > recordingStartTime) {
+          const allSegments = AudioFilters.filterSpeechSegments(this._subtitles);
+          speechSegments = allSegments
+            .filter(seg => seg.endTime > recordingStartTime && seg.startTime < recordingEndTime)
+            .map(seg => ({
+              ...seg,
+              startTime: Math.max(0, seg.startTime - recordingStartTime),
+              endTime: Math.min(seg.endTime, recordingEndTime) - recordingStartTime
+            }));
         }
-      });
 
-    } catch (error) {
-      this._hideYLERecordingUI();
-      if (!error.message.includes('cancelled') && !error.message.includes('denied')) {
-        console.error('DualSubExtension: Screen recording error:', error.message);
-        alert(error.message);
+        // Automatically extract speech-only MP3 (no modal)
+        await ScreenRecorder.extractSpeechAudio(blob, speechSegments, {
+          onProgress: (_currentTime, _totalTime, percent, phase) => {
+            const status = phase === 'encoding' ? 'Encoding MP3...' : 'Extracting speech...';
+            this._showYLEProcessingStatus(`${status} ${Math.round(percent)}%`);
+          },
+          onComplete: async (mp3Blob) => {
+            this._hideYLERecordingUI();
+            const filename = this._generateFilename();
+            await this._downloadBlob(mp3Blob, filename);
+          },
+          onError: (error) => {
+            this._hideYLERecordingUI();
+            console.error('DualSubExtension: Extraction failed:', error);
+          }
+        });
+      },
+      onError: (error) => {
+        this._hideYLERecordingUI();
+        const message = error?.message || String(error);
+        if (!message.includes('cancelled') && !message.includes('denied')) {
+          console.error('DualSubExtension: Screen recording error:', message);
+          alert(message);
+        }
       }
-    }
+    });
   },
 
   /**
@@ -753,6 +766,11 @@ const ControlIntegration = {
    */
   async _downloadBlob(blob, filename) {
     try {
+      const MAX_IPC_BLOB_BYTES = 45 * 1024 * 1024;
+      if (blob.size > MAX_IPC_BLOB_BYTES) {
+        throw new Error('Recorded audio exceeds the 45 MB extension download limit. Try recording a shorter segment.');
+      }
+
       // Convert blob to data URL for background script
       const dataUrl = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -763,7 +781,7 @@ const ControlIntegration = {
 
       // Send to background script to download via chrome.downloads API
       // This avoids any focus events on the page
-      const response = await chrome.runtime.sendMessage({
+      const response = await safeSendMessage({
         action: 'downloadBlob',
         data: { dataUrl, filename }
       });
@@ -775,14 +793,6 @@ const ControlIntegration = {
       console.error('DualSubExtension: Download error:', error);
       alert(error.message || 'Download failed');
     }
-  },
-
-  /**
-   * Check if currently skipping (for auto-pause prevention)
-   * @returns {boolean}
-   */
-  isSkipping() {
-    return ControlActions.isSkipping();
   }
 };
 

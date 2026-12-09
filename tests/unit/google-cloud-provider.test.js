@@ -111,6 +111,13 @@ function buildBackgroundHarness(storageData) {
 
     const backgroundPath = path.resolve(__dirname, '../../background.js');
     const backgroundSource = fs.readFileSync(backgroundPath, 'utf8');
+    const utilsPath = path.resolve(__dirname, '../../utils.js');
+    const utilsSource = fs.readFileSync(utilsPath, 'utf8');
+    context.importScripts = (scriptName) => {
+        if (scriptName === 'utils.js') {
+            vm.runInContext(utilsSource, context, { filename: 'utils.js' });
+        }
+    };
     vm.createContext(context);
     vm.runInContext(backgroundSource, context, { filename: 'background.js' });
 

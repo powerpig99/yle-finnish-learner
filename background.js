@@ -1,17 +1,35 @@
 importScripts('utils.js');
-let currentProvider = { provider: 'google' }; // Default to free Google Translate
+const DEFAULT_PROVIDER_CONFIG = Object.freeze({
+    provider: 'google',
+    apiKey: '',
+    geminiModel: 'gemini-2.5-flash-lite',
+    grokModel: 'grok-4-1-fast-non-reasoning-latest',
+});
+let currentProvider = DEFAULT_PROVIDER_CONFIG;
+let providerConfigVersion = 0;
+let providerConfigPromise = null;
 const KIMI_API_URL = 'https://api.kimi.com/coding/v1/messages';
 const KIMI_MODEL = 'kimi-coding/k2p5';
 const GEMINI_MODEL_25_FLASH_LITE = 'gemini-2.5-flash-lite';
 const GEMINI_MODEL_31_FLASH_LITE_PREVIEW = 'gemini-3.1-flash-lite-preview';
 const DEFAULT_GEMINI_MODEL = GEMINI_MODEL_25_FLASH_LITE;
 const DEFAULT_GROK_MODEL = 'grok-4-1-fast-non-reasoning-latest';
+const PROVIDER_FETCH_TIMEOUT_MS = 30000;
 const SUPPORTED_GEMINI_MODELS = new Set([
     GEMINI_MODEL_25_FLASH_LITE,
     GEMINI_MODEL_31_FLASH_LITE_PREVIEW
 ]);
-// Load provider config on startup
-loadProviderConfig();
+const PROVIDER_STORAGE_KEYS = [
+    'translationProvider',
+    'googleCloudApiKey',
+    'deeplApiKey',
+    'claudeApiKey',
+    'geminiApiKey',
+    'geminiModel',
+    'grokModel',
+    'grokApiKey',
+    'kimiApiKey'
+];
 function normalizeGeminiModel(model) {
     return SUPPORTED_GEMINI_MODELS.has(model) ? model : DEFAULT_GEMINI_MODEL;
 }
@@ -23,23 +41,17 @@ function normalizeGrokModel(model) {
     return normalizedModel || DEFAULT_GROK_MODEL;
 }
 async function loadProviderConfig() {
-    try {
-        const result = await chrome.storage.sync.get([
-            'translationProvider',
-            'googleCloudApiKey',
-            'deeplApiKey',
-            'claudeApiKey',
-            'geminiApiKey',
-            'geminiModel',
-            'grokModel',
-            'grokApiKey',
-            'kimiApiKey'
-        ]);
-        if (result.translationProvider) {
-            currentProvider.provider = result.translationProvider;
+    const loadVersion = ++providerConfigVersion;
+    const loadPromise = (async () => {
+        try {
+            const result = await chrome.storage.sync.get(PROVIDER_STORAGE_KEYS);
+            const provider = (typeof result.translationProvider === 'string' && result.translationProvider.trim())
+                ? result.translationProvider.trim()
+                : 'google';
             /**
              * Provider-specific API key lookup.
              * Keep provider->key mapping in sync with:
+             * - utils.js (PROVIDER_API_KEY_FIELDS)
              * - content/settings.js (checkHasValidProvider keyMap)
              * - extension-options-page/options.js (state.apiKeys)
              */
@@ -51,20 +63,42 @@ async function loadProviderConfig() {
                 grok: result.grokApiKey,
                 kimi: result.kimiApiKey,
             };
-            currentProvider.apiKey = apiKeyMap[result.translationProvider] || '';
+            const snapshot = Object.freeze({
+                provider,
+                apiKey: typeof apiKeyMap[provider] === 'string' ? apiKeyMap[provider] : '',
+                geminiModel: normalizeGeminiModel(result.geminiModel),
+                grokModel: normalizeGrokModel(result.grokModel),
+            });
+            if (loadVersion === providerConfigVersion) {
+                currentProvider = snapshot;
+            }
+            return currentProvider;
         }
-        currentProvider.geminiModel = normalizeGeminiModel(result.geminiModel);
-        currentProvider.grokModel = normalizeGrokModel(result.grokModel);
-    }
-    catch (error) {
-        console.error('YleDualSubExtension: Error loading provider config:', error);
-    }
+        catch (error) {
+            console.error('YleDualSubExtension: Error loading provider config:', error);
+            return currentProvider;
+        }
+    })();
+    providerConfigPromise = loadPromise;
+    return loadPromise;
 }
+async function ensureProviderConfigLoaded(configOverride = null) {
+    if (configOverride) {
+        return configOverride;
+    }
+    if (!providerConfigPromise) {
+        return loadProviderConfig();
+    }
+    await providerConfigPromise;
+    return currentProvider;
+}
+// Eagerly warm provider config on service worker startup
+loadProviderConfig();
 // Listen for storage changes
 chrome.storage.onChanged.addListener((changes, namespace) => {
     if (namespace === 'sync') {
-        const providerKeys = ['translationProvider', 'googleCloudApiKey', 'deeplApiKey', 'claudeApiKey', 'geminiApiKey', 'geminiModel', 'grokModel', 'grokApiKey', 'kimiApiKey'];
-        if (providerKeys.some(key => changes[key])) {
+        if (PROVIDER_STORAGE_KEYS.some(key => changes[key])) {
+            providerConfigPromise = null;
             loadProviderConfig();
         }
     }
@@ -89,17 +123,18 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     }
     if (request.action === 'openOptionsPage') {
         chrome.runtime.openOptionsPage();
+        sendResponse({ success: true });
         return false;
     }
     if (request.action === 'clearWordCache') {
         clearWordTranslationCache()
-            .then(count => sendResponse({ success: true, count }))
+            .then(result => sendResponse({ success: true, ...result }))
             .catch(error => sendResponse({ success: false, error: error.message }));
         return true;
     }
     if (request.action === 'clearSubtitleCaches') {
         clearSubtitleCachesInTabs()
-            .then(count => sendResponse({ success: true, count }))
+            .then(result => sendResponse({ success: true, ...result }))
             .catch(error => sendResponse({ success: false, error: error.message }));
         return true;
     }
@@ -145,74 +180,102 @@ async function downloadBlobViaAPI(dataUrl, filename) {
 
 const YLE_TAB_URL_PATTERN = 'https://areena.yle.fi/*';
 
-async function requestCountFromYleTabs(action) {
+async function queryYleTabs() {
     const tabs = await chrome.tabs.query({ url: [YLE_TAB_URL_PATTERN] });
-    if (tabs.length === 0) {
-        return [];
-    }
-    const countPromises = tabs.map((tab) => {
-        if (typeof tab.id !== 'number') {
-            return Promise.resolve(0);
-        }
-        return chrome.tabs.sendMessage(tab.id, { action })
-            .then(response => response?.count || 0)
-            .catch(() => 0);
-    });
-    return Promise.all(countPromises);
+    return tabs.filter((tab) => typeof tab.id === 'number');
 }
 
-async function aggregateYleTabCounts(action, aggregate, onError = null) {
+async function queryFirstResponsiveYleTab(tabs, action) {
+    for (const tab of tabs) {
+        try {
+            const response = await chrome.tabs.sendMessage(tab.id, { action });
+            if (response && response.success) {
+                return { tabId: tab.id, response };
+            }
+        }
+        catch {
+            // Try next YLE tab if this one has no live content script
+        }
+    }
+    return null;
+}
+
+async function clearOriginCacheViaSingleYleTab(clearDbAction, clearMemoryAction, onError = null) {
     try {
-        const counts = await requestCountFromYleTabs(action);
-        return aggregate(counts);
+        const tabs = await queryYleTabs();
+        if (tabs.length === 0) {
+            return { count: 0, noYleTabOpen: true };
+        }
+        // Clear shared origin IndexedDB in exactly one responsive tab to avoid concurrent IDB clear races.
+        const primaryResult = await queryFirstResponsiveYleTab(tabs, clearDbAction);
+        if (!primaryResult) {
+            return { count: 0, noYleTabOpen: true };
+        }
+        // Invalidate in-memory caches in all other open YLE tabs without touching IndexedDB again.
+        const siblingTabs = tabs.filter((tab) => tab.id !== primaryResult.tabId);
+        await Promise.all(
+            siblingTabs.map((tab) => chrome.tabs.sendMessage(tab.id, { action: clearMemoryAction }).catch(() => {}))
+        );
+        return { count: primaryResult.response.count || 0, noYleTabOpen: false };
     }
     catch (error) {
         if (onError) {
             onError(error);
         }
-        return 0;
+        return { count: 0, noYleTabOpen: false };
     }
 }
 
 /**
- * Clear all word translations from IndexedDB cache via content scripts
- * Note: Word cache is stored in web page origins, so we must ask content scripts to clear it.
- * @returns {Promise<number>} Number of entries cleared
+ * Clear all word translations from IndexedDB cache via a single content script,
+ * then clear in-memory word caches in all sibling YLE tabs.
+ * @returns {Promise<{count: number, noYleTabOpen: boolean}>}
  */
 async function clearWordTranslationCache() {
-    // Return the max count cleared (same origin cache is shared across tabs)
-    const maxCleared = await aggregateYleTabCounts(
+    return clearOriginCacheViaSingleYleTab(
         'clearWordCache',
-        (counts) => Math.max(0, ...counts),
+        'clearWordMemoryCache',
         (error) => console.error('YleDualSubExtension: Failed to clear word cache:', error)
     );
-    return maxCleared;
 }
 /**
- * Get all cache counts
- * @returns {Promise<{wordCount: number, subtitleCount: number}>}
+ * Get all cache counts from one responsive YLE tab (origin-shared IndexedDB).
+ * @returns {Promise<{wordCount: number, subtitleCount: number, noYleTabOpen: boolean}>}
  */
 async function getCacheCounts() {
-    const [wordCount, subtitleCount] = await Promise.all([
-        // Word cache is shared per origin; use max across YLE tabs.
-        aggregateYleTabCounts('getWordCacheCount', (counts) => Math.max(0, ...counts)),
-        // Subtitle cache is now read from shared IndexedDB; use max across YLE tabs.
-        aggregateYleTabCounts('getSubtitleCacheCount', (counts) => Math.max(0, ...counts))
-    ]);
-    return { wordCount, subtitleCount };
+    try {
+        const tabs = await queryYleTabs();
+        if (tabs.length === 0) {
+            return { wordCount: 0, subtitleCount: 0, noYleTabOpen: true };
+        }
+        const [wordResult, subtitleResult] = await Promise.all([
+            queryFirstResponsiveYleTab(tabs, 'getWordCacheCount'),
+            queryFirstResponsiveYleTab(tabs, 'getSubtitleCacheCount')
+        ]);
+        if (!wordResult && !subtitleResult) {
+            return { wordCount: 0, subtitleCount: 0, noYleTabOpen: true };
+        }
+        return {
+            wordCount: wordResult?.response?.count || 0,
+            subtitleCount: subtitleResult?.response?.count || 0,
+            noYleTabOpen: false
+        };
+    }
+    catch (error) {
+        console.warn('YleDualSubExtension: Error getting cache counts:', error);
+        return { wordCount: 0, subtitleCount: 0, noYleTabOpen: false };
+    }
 }
 /**
- * Clear subtitle cache in all tabs
- * @returns {Promise<number>}
+ * Clear subtitle cache in IndexedDB via one YLE tab, then clear in-memory state in all sibling tabs.
+ * @returns {Promise<{count: number, noYleTabOpen: boolean}>}
  */
 async function clearSubtitleCachesInTabs() {
-    const subtitleCount = await aggregateYleTabCounts(
+    return clearOriginCacheViaSingleYleTab(
         'clearSubtitleCache',
-        // Shared IndexedDB cache: each tab reports same pool, so use max to avoid overcount.
-        (counts) => Math.max(0, ...counts),
+        'clearSubtitleMemoryCache',
         (error) => console.warn('YleDualSubExtension: Error clearing subtitle caches:', error)
     );
-    return subtitleCount;
 }
 // ==================================
 // TRANSLATION ROUTER
@@ -229,20 +292,47 @@ function isRetryableTranslationError(errorMsg) {
     }
     const normalizedError = errorMsg.toLowerCase();
     return normalizedError.includes('rate limit') ||
+        normalizedError.includes('429') ||
+        normalizedError.includes('500') ||
+        normalizedError.includes('502') ||
         normalizedError.includes('503') ||
-        normalizedError.includes('failed to fetch');
+        normalizedError.includes('504') ||
+        normalizedError.includes('529') ||
+        normalizedError.includes('server error') ||
+        normalizedError.includes('overloaded') ||
+        normalizedError.includes('failed to fetch') ||
+        normalizedError.includes('timed out') ||
+        normalizedError.includes('aborted');
+}
+async function fetchProviderWithTimeout(url, options = {}, timeoutMs = PROVIDER_FETCH_TIMEOUT_MS) {
+    if (typeof fetchWithTimeout === 'function') {
+        return fetchWithTimeout(url, options, timeoutMs);
+    }
+    if (typeof AbortController === 'undefined' || !(timeoutMs > 0)) {
+        return fetch(url, options);
+    }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, { ...options, signal: controller.signal });
+    }
+    finally {
+        clearTimeout(timeoutId);
+    }
 }
 /**
  * Main translation function with error handling and retries
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
+ * @param {Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>|null} [config]
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateTextsWithErrorHandling(texts, targetLanguage) {
+async function translateTextsWithErrorHandling(texts, targetLanguage, config = null) {
+    const providerConfig = await ensureProviderConfigLoaded(config);
     const MAX_RETRIES = 3;
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
         try {
-            const result = await translateTexts(texts, targetLanguage);
+            const result = await translateTexts(texts, targetLanguage, providerConfig);
             if (result[0]) {
                 return result;
             }
@@ -270,25 +360,27 @@ async function translateTextsWithErrorHandling(texts, targetLanguage) {
  * Route translation to the appropriate provider
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
+ * @param {Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>|null} [config]
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateTexts(texts, targetLanguage) {
-    const provider = currentProvider.provider;
+async function translateTexts(texts, targetLanguage, config = null) {
+    const providerConfig = await ensureProviderConfigLoaded(config);
+    const provider = providerConfig.provider;
     switch (provider) {
         case 'google':
             return translateWithGoogle(texts, targetLanguage);
         case 'googleCloud':
-            return translateWithGoogleCloud(texts, targetLanguage);
+            return translateWithGoogleCloud(texts, targetLanguage, providerConfig);
         case 'deepl':
-            return translateWithDeepL(texts, targetLanguage);
+            return translateWithDeepL(texts, targetLanguage, providerConfig);
         case 'claude':
-            return translateWithClaude(texts, targetLanguage);
+            return translateWithClaude(texts, targetLanguage, providerConfig);
         case 'gemini':
-            return translateWithGemini(texts, targetLanguage);
+            return translateWithGemini(texts, targetLanguage, providerConfig);
         case 'grok':
-            return translateWithGrok(texts, targetLanguage);
+            return translateWithGrok(texts, targetLanguage, providerConfig);
         case 'kimi':
-            return translateWithKimi(texts, targetLanguage);
+            return translateWithKimi(texts, targetLanguage, providerConfig);
         default:
             return translateWithGoogle(texts, targetLanguage);
     }
@@ -302,17 +394,18 @@ async function translateTexts(texts, targetLanguage) {
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
 async function translateBatchWithContext(texts, targetLanguage, isContextual) {
-    const provider = currentProvider.provider;
+    const providerConfig = await ensureProviderConfigLoaded();
+    const provider = providerConfig.provider;
     // For standard translation APIs, use regular translation (they don't benefit from context prompts)
     if (provider === 'google' || provider === 'googleCloud' || provider === 'deepl') {
-        return translateTextsWithErrorHandling(texts, targetLanguage);
+        return translateTextsWithErrorHandling(texts, targetLanguage, providerConfig);
     }
     // For AI providers, use contextual translation
     if (isContextual && (provider === 'claude' || provider === 'gemini' || provider === 'grok' || provider === 'kimi')) {
-        return translateWithContextualAI(texts, targetLanguage, provider);
+        return translateWithContextualAI(texts, targetLanguage, providerConfig);
     }
     // Fallback to regular translation
-    return translateTextsWithErrorHandling(texts, targetLanguage);
+    return translateTextsWithErrorHandling(texts, targetLanguage, providerConfig);
 }
 function normalizeTranslatedLines(content, originals) {
     const translations = String(content || '')
@@ -382,18 +475,19 @@ function mapAiProviderStatusError(provider, status, detail = '') {
     return withDetail(`${provider} error: ${status}`);
 }
 
-async function requestAiProviderText(provider, prompt, maxTokens) {
+async function requestAiProviderText(provider, prompt, maxTokens, config = null) {
+    const providerConfig = await ensureProviderConfigLoaded(config);
     if (provider === 'kimi') {
-        return requestKimiCompletion(prompt, maxTokens);
+        return requestKimiCompletion(prompt, maxTokens, providerConfig);
     }
-    const apiKey = currentProvider.apiKey;
+    const apiKey = providerConfig.apiKey;
     if (!apiKey) {
         return [false, `${provider} API key not configured`];
     }
     try {
         let response;
         if (provider === 'claude') {
-            response = await fetch('https://api.anthropic.com/v1/messages', {
+            response = await fetchProviderWithTimeout('https://api.anthropic.com/v1/messages', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -415,10 +509,13 @@ async function requestAiProviderText(provider, prompt, maxTokens) {
             return [true, data?.content?.[0]?.text || ''];
         }
         if (provider === 'gemini') {
-            const geminiModel = normalizeGeminiModel(currentProvider.geminiModel);
-            response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`, {
+            const geminiModel = normalizeGeminiModel(providerConfig.geminiModel);
+            response = await fetchProviderWithTimeout(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': apiKey
+                },
                 body: JSON.stringify({
                     contents: [{ parts: [{ text: prompt }] }],
                     generationConfig: { temperature: 0.1, maxOutputTokens: maxTokens }
@@ -432,8 +529,8 @@ async function requestAiProviderText(provider, prompt, maxTokens) {
             return [true, data?.candidates?.[0]?.content?.parts?.[0]?.text || ''];
         }
         if (provider === 'grok') {
-            const grokModel = normalizeGrokModel(currentProvider.grokModel);
-            response = await fetch('https://api.x.ai/v1/chat/completions', {
+            const grokModel = normalizeGrokModel(providerConfig.grokModel);
+            response = await fetchProviderWithTimeout('https://api.x.ai/v1/chat/completions', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -456,6 +553,9 @@ async function requestAiProviderText(provider, prompt, maxTokens) {
         return [false, 'Unsupported provider for contextual translation'];
     }
     catch (error) {
+        if (error?.name === 'AbortError') {
+            return [false, `${provider} translation timed out`];
+        }
         return [false, `${provider} translation failed: ${error.message || String(error)}`];
     }
 }
@@ -464,10 +564,14 @@ async function requestAiProviderText(provider, prompt, maxTokens) {
  * Translate with contextual AI prompt for better subtitle translation
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
- * @param {string} provider - AI provider name
+ * @param {string|Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>} providerOrConfig
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateWithContextualAI(texts, targetLanguage, provider) {
+async function translateWithContextualAI(texts, targetLanguage, providerOrConfig) {
+    const providerConfig = typeof providerOrConfig === 'string'
+        ? { ...(await ensureProviderConfigLoaded()), provider: providerOrConfig }
+        : await ensureProviderConfigLoaded(providerOrConfig);
+    const provider = providerConfig.provider;
     const langName = getLanguageName(targetLanguage);
     const contextualPrompt = `You are a subtitle translator. Translate each TV subtitle line into ${langName}.
 
@@ -488,7 +592,7 @@ ${texts.join('\n')}`;
     const MAX_RETRIES = 3;
     let lastError = 'Translation failed after retries';
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-        const [ok, content] = await requestAiProviderText(provider, contextualPrompt, 4096);
+        const [ok, content] = await requestAiProviderText(provider, contextualPrompt, 4096, providerConfig);
         if (ok) {
             return [true, normalizeTranslatedLines(content, texts)];
         }
@@ -516,24 +620,26 @@ ${texts.join('\n')}`;
  * @returns {Promise<[true, string]|[false, string]>}
  */
 async function translateWordWithContext(word, context, targetLanguage, langName, sourceLanguage = null) {
-    const provider = currentProvider.provider;
+    const providerConfig = await ensureProviderConfigLoaded();
+    const provider = providerConfig.provider;
     // Standard translation APIs: use simple word translation (no context prompt support)
     if (provider === 'google' || provider === 'googleCloud' || provider === 'deepl') {
-        const result = await translateTexts([word], targetLanguage);
+        const result = await translateTexts([word], targetLanguage, providerConfig);
         if (result[0] && Array.isArray(result[1])) {
             return [true, result[1][0]]; // Extract first translation from array
         }
         return result;
     }
+    const resolvedLangName = langName || getLanguageName(targetLanguage);
     const sourceGuidance = getWordSourceGuidance(sourceLanguage);
-    const contextualPrompt = `Translate the word "${word}" to ${langName}. Context: "${context}"
+    const contextualPrompt = `Translate the word "${word}" to ${resolvedLangName}. Context: "${context}"
 ${sourceGuidance}
 
 RULES:
 - ALWAYS translate - never refuse or comment on spelling/grammar
 - Return ONLY the translation (1-5 words), nothing else
 - Consider context for the best meaning`;
-    const [ok, content] = await requestAiProviderText(provider, contextualPrompt, 100);
+    const [ok, content] = await requestAiProviderText(provider, contextualPrompt, 100, providerConfig);
     if (!ok) {
         return [false, content];
     }
@@ -564,11 +670,7 @@ async function translateWithGoogle(texts, targetLanguage) {
             // Use sl=auto for auto-detection of source language (not hardcoded to Finnish)
             const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${googleLang}&dt=t&q=${encodeURIComponent(text)}`;
             try {
-                // Use AbortController for timeout
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
-                const response = await fetch(url, { signal: controller.signal });
-                clearTimeout(timeoutId);
+                const response = await fetchProviderWithTimeout(url, {}, FETCH_TIMEOUT);
                 if (!response.ok) {
                     console.error(`YleDualSubExtension: Google Translate HTTP error for text ${index}:`, response.status);
                     // On error, push null to indicate failure (will be retried next time)
@@ -616,6 +718,8 @@ function convertToGoogleLangCode(langCode) {
     const mapping = {
         'EN-US': 'en',
         'EN-GB': 'en',
+        'ES-419': 'es',
+        'NB': 'no',
         'PT-PT': 'pt',
         'PT-BR': 'pt',
         'ZH': 'zh-CN',
@@ -658,14 +762,15 @@ async function getResponseErrorDetail(response, providerLabel) {
  * @param {string} targetLanguage - Target language code
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateWithGoogleCloud(texts, targetLanguage) {
-    const apiKey = currentProvider.apiKey;
+async function translateWithGoogleCloud(texts, targetLanguage, config = null) {
+    const providerConfig = await ensureProviderConfigLoaded(config);
+    const apiKey = providerConfig.apiKey;
     if (!apiKey) {
         return [false, 'Google Cloud API key not configured. Please add your API key in settings.'];
     }
-    const url = `https://translation.googleapis.com/language/translate/v2?key=${apiKey}`;
+    const url = `https://translation.googleapis.com/language/translate/v2?key=${encodeURIComponent(apiKey)}`;
     try {
-        const response = await fetch(url, {
+        const response = await fetchProviderWithTimeout(url, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
@@ -703,6 +808,9 @@ async function translateWithGoogleCloud(texts, targetLanguage) {
     }
     catch (error) {
         console.error('YleDualSubExtension: Google Cloud error:', error);
+        if (error?.name === 'AbortError') {
+            return [false, 'Google Cloud translation timed out'];
+        }
         return [false, 'Google Cloud translation failed: ' + (error.message || String(error))];
     }
 }
@@ -713,16 +821,18 @@ async function translateWithGoogleCloud(texts, targetLanguage) {
  * Translate using DeepL API
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
+ * @param {Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>|null} [config]
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateWithDeepL(texts, targetLanguage) {
-    const apiKey = currentProvider.apiKey;
+async function translateWithDeepL(texts, targetLanguage, config = null) {
+    const providerConfig = await ensureProviderConfigLoaded(config);
+    const apiKey = providerConfig.apiKey;
     if (!apiKey) {
         return [false, 'DeepL API key not configured. Please add your API key in settings.'];
     }
     const url = 'https://api-free.deepl.com/v2/translate';
     try {
-        const response = await fetch(url, {
+        const response = await fetchProviderWithTimeout(url, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -750,6 +860,9 @@ async function translateWithDeepL(texts, targetLanguage) {
     }
     catch (error) {
         console.error('YleDualSubExtension: DeepL error:', error);
+        if (error?.name === 'AbortError') {
+            return [false, 'DeepL translation timed out'];
+        }
         return [false, 'DeepL translation failed: ' + error.message];
     }
 }
@@ -760,14 +873,15 @@ async function translateWithDeepL(texts, targetLanguage) {
  * Translate using Claude API
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
+ * @param {Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>|null} [config]
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateWithClaude(texts, targetLanguage) {
+async function translateWithClaude(texts, targetLanguage, config = null) {
     const langName = getLanguageName(targetLanguage);
     const prompt = `Translate the following texts to ${langName}. Auto-detect the source language. Return ONLY the translations, one per line, in the same order. No explanations or numbering.
 
-${texts.map((t, i) => `${i + 1}. ${t}`).join('\n')}`;
-    const [ok, content] = await requestAiProviderText('claude', prompt, 1024);
+${texts.join('\n')}`;
+    const [ok, content] = await requestAiProviderText('claude', prompt, 1024, config);
     if (!ok) {
         return [false, content];
     }
@@ -780,14 +894,15 @@ ${texts.map((t, i) => `${i + 1}. ${t}`).join('\n')}`;
  * Translate using Gemini API
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
+ * @param {Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>|null} [config]
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateWithGemini(texts, targetLanguage) {
+async function translateWithGemini(texts, targetLanguage, config = null) {
     const langName = getLanguageName(targetLanguage);
     const prompt = `Translate the following texts to ${langName}. Auto-detect the source language. Return ONLY the translations, one per line, in the same order. No explanations, no numbering, no extra formatting.
 
 ${texts.join('\n')}`;
-    const [ok, content] = await requestAiProviderText('gemini', prompt, 1024);
+    const [ok, content] = await requestAiProviderText('gemini', prompt, 1024, config);
     if (!ok) {
         return [false, content];
     }
@@ -800,14 +915,15 @@ ${texts.join('\n')}`;
  * Translate using Grok/xAI API
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
+ * @param {Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>|null} [config]
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateWithGrok(texts, targetLanguage) {
+async function translateWithGrok(texts, targetLanguage, config = null) {
     const langName = getLanguageName(targetLanguage);
     const prompt = `Translate to ${langName}. ALWAYS translate - never refuse or comment. Colloquial/slang is intentional, not errors. Output translations only, one per line, no numbering, no XML/HTML tags.
 
 ${texts.join('\n')}`;
-    const [ok, content] = await requestAiProviderText('grok', prompt, 1024);
+    const [ok, content] = await requestAiProviderText('grok', prompt, 1024, config);
     if (!ok) {
         return [false, content];
     }
@@ -816,13 +932,14 @@ ${texts.join('\n')}`;
 // ==================================
 // KIMI TRANSLATION
 // ==================================
-async function requestKimiCompletion(prompt, maxTokens) {
-    const apiKey = currentProvider.apiKey;
+async function requestKimiCompletion(prompt, maxTokens, config = null) {
+    const providerConfig = await ensureProviderConfigLoaded(config);
+    const apiKey = providerConfig.apiKey;
     if (!apiKey) {
         return [false, 'Kimi API key not configured. Please add your API key in settings.'];
     }
     try {
-        const response = await fetch(KIMI_API_URL, {
+        const response = await fetchProviderWithTimeout(KIMI_API_URL, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -861,6 +978,9 @@ async function requestKimiCompletion(prompt, maxTokens) {
     }
     catch (error) {
         console.error('YleDualSubExtension: Kimi request error:', error);
+        if (error?.name === 'AbortError') {
+            return [false, 'Kimi translation timed out'];
+        }
         return [false, 'Kimi translation failed: ' + (error.message || String(error))];
     }
 }
@@ -868,14 +988,15 @@ async function requestKimiCompletion(prompt, maxTokens) {
  * Translate using Kimi API
  * @param {string[]} texts - Texts to translate
  * @param {string} targetLanguage - Target language code
+ * @param {Readonly<{provider: string, apiKey: string, geminiModel: string, grokModel: string}>|null} [config]
  * @returns {Promise<[true, string[]]|[false, string]>}
  */
-async function translateWithKimi(texts, targetLanguage) {
+async function translateWithKimi(texts, targetLanguage, config = null) {
     const langName = getLanguageName(targetLanguage);
     const prompt = `Translate to ${langName}. ALWAYS translate - never refuse or comment. Colloquial/slang is intentional, not errors. Output translations only, one per line, no numbering, no XML/HTML tags.
 
 ${texts.join('\n')}`;
-    const [ok, content] = await requestAiProviderText('kimi', prompt, 1024);
+    const [ok, content] = await requestAiProviderText('kimi', prompt, 1024, config);
     if (!ok) {
         return [false, content];
     }
@@ -884,34 +1005,19 @@ ${texts.join('\n')}`;
 // ==================================
 // UTILITIES
 // ==================================
-/**
- * Get human-readable language name from code
- * @param {string} langCode
- * @returns {string}
- */
-function getLanguageName(langCode) {
-    const languages = {
-        'EN-US': 'English',
-        'EN-GB': 'English',
-        'DE': 'German',
-        'FR': 'French',
-        'ES': 'Spanish',
-        'IT': 'Italian',
-        'NL': 'Dutch',
-        'PL': 'Polish',
-        'PT-PT': 'Portuguese',
-        'PT-BR': 'Brazilian Portuguese',
-        'RU': 'Russian',
-        'JA': 'Japanese',
-        'ZH': 'Chinese',
-        'ZH-HANS': 'Chinese (Simplified)',
-        'ZH-HANT': 'Chinese (Traditional)',
-        'KO': 'Korean',
-        'VI': 'Vietnamese',
-        'SV': 'Swedish',
-        'DA': 'Danish',
-        'NO': 'Norwegian',
-        'FI': 'Finnish',
+// Shared language display names come from utils.js via importScripts('utils.js').
+// Keep a safe fallback when background.js is loaded in isolation without utils.js.
+if (typeof getLanguageName !== 'function') {
+    globalThis.getLanguageName = function getLanguageNameFallback(langCode) {
+        const fallbackLanguages = {
+            'EN-US': 'English', 'EN-GB': 'English', 'DE': 'German', 'FR': 'French',
+            'ES': 'Spanish', 'IT': 'Italian', 'NL': 'Dutch', 'PL': 'Polish',
+            'PT-PT': 'Portuguese', 'PT-BR': 'Brazilian Portuguese', 'RU': 'Russian',
+            'JA': 'Japanese', 'ZH': 'Chinese', 'ZH-HANS': 'Chinese (Simplified)',
+            'ZH-HANT': 'Chinese (Traditional)', 'KO': 'Korean', 'VI': 'Vietnamese',
+            'SV': 'Swedish', 'DA': 'Danish', 'NO': 'Norwegian', 'NB': 'Norwegian (Bokmål)',
+            'FI': 'Finnish',
+        };
+        return fallbackLanguages[langCode] || langCode;
     };
-    return languages[langCode] || langCode;
 }

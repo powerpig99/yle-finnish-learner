@@ -42,7 +42,6 @@ yle-language-reactor/
 │       └── runtime-messages.js  # Popup + runtime message handlers
 │
 ├── Shared JS modules
-│   ├── inject.js             # Script injector for YLE
 │   ├── database.js           # IndexedDB word translation cache
 │   ├── utils.js              # Storage utilities
 │   └── popup.js              # Minimal popup handler
@@ -630,6 +629,18 @@ _autoPauseTimeout = setTimeout(function autoPauseCheck() {
 
 **Key insight:** Never trust wall-clock setTimeout to correspond exactly to video position. Always verify `video.currentTime` before taking position-dependent actions. Seek-to-play has a startup delay (~60ms) that causes systematic early timer fires.
 
+### 23. Source Language Detection Must Use `video.textTracks`, Not VTT Text Heuristics (Session 2026-12-09)
+**Problem:** Dual subtitles disappeared completely on Finnish episodes (e.g. *Muumilaakso*, `areena.yle.fi/1-4529479`) even though DS and CC were both ON.
+
+**Root Cause:** Moving `platforms/yle/yle-injected.js` to `MAIN` world at `document_start` fixed missed early VTT segments — which exposed a latent bug in `LanguageDetector.detectFromBatch()`. *Muumilaakso*'s early segment `index_10_0_2.vtt` (00:14) contains an English intro song (`"Bright clouds / They will pass through / There is magic in you"`). `LanguageDetector` matched English keywords and permanently locked `_detected = 'en'` on the first batch. With `targetLanguage = 'EN-US'`, `shouldTranslate()` evaluated `'en' === 'en'` and disabled all translations for the entire Finnish episode.
+
+**Solution (`content/settings.js`, `content/ui-events.js`, `platforms/yle/yle-injected.js`, `utils.js`):**
+1. Deleted the heuristic `LanguageDetector` from `platforms/yle/yle-injected.js`.
+2. Read the authoritative subtitle language directly from the active non-metadata `video.textTracks` entry (`track.language`, e.g. `'fin'` → `'fi'`, `'swe'` → `'sv'`), alongside CC ON/OFF detection in `content/settings.js` (`setupVideoSpeedControl`).
+3. Re-render the current visible subtitle on `yleSourceLanguageDetected` changes and after `startSettingsBootstrap()` finishes loading `dualSubEnabled`.
+
+**Key insight:** Never guess track language from early subtitle lines (intro songs, foreign quotes). `video.textTracks[i].language` comes straight from YLE's HLS/DASH manifest, stays authoritative across the whole episode, and updates immediately when switching tracks (filter out `kind === 'metadata'` / `'chapters'` tracks like `id3`).
+
 ---
 
 ## Debugging Methodology
@@ -750,8 +761,8 @@ See "YLE Menu Focus Issue" above - likely focusVideo() stealing focus.
 - **No build step.** Source JS is loaded directly by Chrome via manifest.json.
 - **No TypeScript.** Types via JSDoc annotations (`/** @type {string} */`). IDE type-checking works via JSDoc.
 - **Tests:** `node --test` (built-in runner) + `fake-indexeddb` (1 devDependency, ~684K node_modules).
-- **Validate:** `npm run validate` = `npm test` (23 tests).
-- **Package:** `bash package_project.sh` → 32-file zip.
+- **Validate:** `npm run validate` = `npm test` (125 tests).
+- **Package:** `bash package_project.sh` → 29-file zip.
 
 ## Key Statistics
 

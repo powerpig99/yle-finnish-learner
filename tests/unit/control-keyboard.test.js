@@ -27,10 +27,12 @@ function buildControlKeyboardHarness(callbacks = {}) {
     vm.runInContext(scriptSource, context, { filename: 'control-keyboard.js' });
 
     const ControlKeyboard = context.window.ControlKeyboard;
-    return new ControlKeyboard({
+    const keyboard = new ControlKeyboard({
         callbacks,
         config: ControlKeyboard.getDefaultConfig(),
     });
+    keyboard.__FakeElement = FakeElement;
+    return keyboard;
 }
 
 function makeKeyboardEvent({
@@ -182,5 +184,33 @@ describe('ControlKeyboard shortcut routing', () => {
         assert.equal(repeatCalls, 1);
         assert.equal(retryCalls, 0);
         assert.equal(event.preventDefaultCalled, true);
+    });
+
+    test('keyup clears pressed-key guard even if focus moved into an input element', () => {
+        let toggleCalls = 0;
+        const keyboard = buildControlKeyboardHarness({
+            onDualSubToggle: () => {
+                toggleCalls += 1;
+            },
+        });
+
+        const down1 = makeKeyboardEvent({ key: 'd', code: 'KeyD' });
+        keyboard._handleKeyDown(down1);
+        assert.equal(toggleCalls, 1);
+
+        // Simulate keyup firing after focus moved into an <input> element
+        const inputTarget = Object.assign(new keyboard.__FakeElement(), {
+            tagName: 'INPUT',
+            isContentEditable: false,
+            closest: () => null,
+        });
+        const upInInput = makeKeyboardEvent({ key: 'd', code: 'KeyD' });
+        upInInput.target = inputTarget;
+        keyboard._handleKeyUp(upInInput);
+        assert.equal(upInInput.preventDefaultCalled, false);
+
+        const down2 = makeKeyboardEvent({ key: 'd', code: 'KeyD' });
+        keyboard._handleKeyDown(down2);
+        assert.equal(toggleCalls, 2);
     });
 });

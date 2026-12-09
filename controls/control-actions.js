@@ -116,9 +116,14 @@ const ControlActions = {
       primeAutoPauseNavigationTarget(endTime);
     }
 
+    const isSameTime = Math.abs(video.currentTime - time) < 0.001;
     video.currentTime = time;
+    if (isSameTime && typeof handleVideoSeekedForAutoPause === 'function') {
+      // Seeking to the current timestamp may not emit 'seeked'; consume primed target now.
+      handleVideoSeekedForAutoPause();
+    }
     if (video.paused) {
-      video.play();
+      Promise.resolve(video.play()).catch(() => {});
     }
     return true;
   },
@@ -148,7 +153,7 @@ const ControlActions = {
     if (!video) return true;
 
     if (video.paused) {
-      video.play();
+      Promise.resolve(video.play()).catch(() => {});
       return false;
     } else {
       video.pause();
