@@ -47,6 +47,12 @@ How to use:
 Privacy:
 No analytics or tracking. Translation text and word lookups are sent directly from your browser to the provider you choose. API keys are stored locally in Chrome sync storage. No data is sent to developer servers.
 
+What's new in v6.3.0:
+• Authoritative subtitle track language detection prevents intro songs from disabling dual subtitles
+• More reliable first-load and episode-switch subtitle capture via early MAIN-world VTT interception
+• Concurrency and reliability hardening across translation queuing, caching, tooltips, auto-pause, audio recording, and settings
+• Subtle subtitle backdrop for improved readability
+
 What's new in v6.2.2:
 • Dual subtitles now anchor to the rendered video frame instead of the player box
 • Subtitle positioning now stays stable in height-constrained and letterboxed layouts

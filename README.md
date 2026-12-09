@@ -178,6 +178,13 @@ Load the extension in developer mode and test on YLE Areena.
 
 ## Changelog
 
+### v6.3.0 (December 2026)
+- **Fixed:** Source language detection now reads authoritative `video.textTracks` metadata instead of guessing from early VTT lines, preventing English intro songs from suppressing translations on Finnish episodes
+- **Fixed:** Eliminated startup, navigation, caching, tooltip, recording, and options-page concurrency race conditions across the service worker, content scripts, and control panel
+- **Improved:** Moved VTT interception to Chrome's `MAIN` world at `document_start` with early-batch buffering and stale-fetch cancellation across episode switches
+- **Improved:** Added subtle subtitle text backdrop for readability, hardened service-worker retry recovery, fast-failed permanent API-key/4xx errors, and prioritized visible subtitle translations
+- **Fixed:** Disabled extension hotkeys when turned off, cleaned up keyboard listeners on DOM detach, fixed dynamic provider warning badge visibility, and improved Unicode word lookup tokenization
+
 ### v6.2.2 (March 2026)
 - **Improved:** Dual subtitles now anchor to the rendered video frame instead of the player box
 - **Improved:** Subtitle font size now scales with rendered video width, including height-constrained letterboxed layouts
