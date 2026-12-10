@@ -1,6 +1,6 @@
 {
   "name": "yle-finnish-learner",
-  "version": "6.3.0",
+  "version": "6.3.1",
   "license": "MIT",
   "scripts": {
     "test": "node --test tests/unit/*.test.js",

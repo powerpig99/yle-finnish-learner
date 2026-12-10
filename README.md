@@ -55,7 +55,7 @@ GitHub releases are the authoritative distribution channel for new versions.
 
 [**Install from Chrome Web Store**](https://chromewebstore.google.com/detail/yle-finnish-learner/iiganofenpnkdhnmjjmfoilobopapmnj)
 
-The Chrome Web Store listing remains available as a stable store version, but new releases are published on GitHub.
+Install directly from the Chrome Web Store, or grab the packaged zip from GitHub Releases above.
 
 ### Manual Installation
 
@@ -177,6 +177,13 @@ Load the extension in developer mode and test on YLE Areena.
 - Only sends data to your chosen translation provider
 
 ## Changelog
+
+### v6.3.1 (December 2026)
+- **Fixed:** Replaced raw `.vtt` XHR/fetch parsing with authoritative `TextTrack.prototype.addCue` capture so subtitle skip, repeat, and auto-pause timings stay aligned with `video.currentTime` on broadcast archive streams (`?archive=1`, e.g. *Ylen aamu*) and zero-gap Elemental VOD streams (*Yle Uutiset*)
+- **Fixed:** Grouped simultaneous multi-line cues into single rendered sentences for accurate pre-translation cache hits and merged contiguous HLS segment-boundary continuations so auto-pause never stops mid-sentence
+- **Fixed:** Cleared old-language navigation cues and immediately synced cached `TextTrack` cues when switching subtitle tracks (`fin` ↔ `swe`)
+- **Fixed:** Prevented dash-prefixed dialogue translations (e.g. `"- So the Peace Prize..."`) from being falsely rejected as `"en"` language labels
+- **Chore:** Upgraded GitHub Actions release workflow to Node 24 (`actions/checkout@v7`, `actions/setup-node@v7`, `softprops/action-gh-release@v3`)
 
 ### v6.3.0 (December 2026)
 - **Fixed:** Source language detection now reads authoritative `video.textTracks` metadata instead of guessing from early VTT lines, preventing English intro songs from suppressing translations on Finnish episodes
