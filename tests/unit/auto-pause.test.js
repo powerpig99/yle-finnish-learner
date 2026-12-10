@@ -82,6 +82,9 @@ function buildAutoPauseHarness({ video, autoPauseEnabled = true, extensionEnable
         extractFunctionSource(settingsSource, 'function setCurrentSubtitleEndTime(endTime)'),
         extractFunctionSource(settingsSource, 'function primeAutoPauseNavigationTarget(endTime)'),
         extractFunctionSource(settingsSource, 'function handleVideoSeekedForAutoPause()'),
+        extractFunctionSource(settingsSource, 'function normalizeCueTextForTimeline(rawText)'),
+        extractFunctionSource(settingsSource, 'function collectSubtitlesFromTextTrack(track)'),
+        extractFunctionSource(settingsSource, 'function extendContiguousCueEndTime(track, startTime, endTime, normalizedText)'),
         extractFunctionSource(settingsSource, 'function getActiveCueEndTime(video)'),
         extractFunctionSource(settingsSource, 'function scheduleAutoPauseLookupRetry()'),
         extractFunctionSource(settingsSource, 'function scheduleAutoPause(fromRetry = false)'),
@@ -250,5 +253,30 @@ describe('auto-pause scheduling', () => {
         assert.ok(timerMeta.delay > 1100 && timerMeta.delay < 1200);
         assert.equal(api.getState().currentSubtitleEndTime, 31.2);
         assert.equal(api.getState().queuedNavigationSubtitleEndTime, null);
+    });
+
+    test('extends active cue end time across contiguous HLS segment boundaries without merging separated repeats', () => {
+        const cues = [
+            { startTime: 39.482, endTime: 42.08, text: 'Hyvää huomenta' },
+            { startTime: 39.482, endTime: 42.08, text: 'ja tervetuloa Ylen aamun seuraan.' },
+            { startTime: 42.08, endTime: 43.701, text: 'Hyvää huomenta' },
+            { startTime: 42.08, endTime: 43.701, text: 'ja tervetuloa Ylen aamun seuraan.' },
+            { startTime: 43.701, endTime: 45.848, text: '-Huomenta.' },
+            { startTime: 60.0, endTime: 62.0, text: 'Hyvää huomenta ja tervetuloa Ylen aamun seuraan.' },
+        ];
+        const video = makeVideo({
+            currentTime: 40.0,
+            tracks: [
+                {
+                    mode: 'hidden',
+                    kind: 'subtitles',
+                    cues,
+                    activeCues: [cues[0], cues[1]],
+                },
+            ],
+        });
+
+        const { api } = buildAutoPauseHarness({ video });
+        assert.equal(api.getActiveCueEndTime(video), 43.701);
     });
 });

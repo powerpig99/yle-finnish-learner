@@ -641,6 +641,18 @@ _autoPauseTimeout = setTimeout(function autoPauseCheck() {
 
 **Key insight:** Never guess track language from early subtitle lines (intro songs, foreign quotes). `video.textTracks[i].language` comes straight from YLE's HLS/DASH manifest, stays authoritative across the whole episode, and updates immediately when switching tracks (filter out `kind === 'metadata'` / `'chapters'` tracks like `id3`).
 
+### 24. Subtitle Timeline & Pre-Translation Must Capture `TextTrack.prototype.addCue`, Not Raw `.vtt` XHR/Fetch (Session 2026-12-10)
+**Problem:** On YLE Areena broadcast archive streams (`?archive=1`, e.g. *Ylen aamu* `1-76113215`), skip back jumped to `0..6s` and immediately paused, skip forward fell back to `+10s`, two-line subtitles missed pre-translation cache, and auto-pause paused mid-sentence at 6-second HLS segment boundaries. Even on Elemental VOD (*Yle Uutiset 20.30*), raw `.vtt` timestamps were ~7ms earlier than `video.textTracks` cues, landing inside the tail of the previous zero-gap cue on skip.
+
+**Root Cause:** Parsing raw `.vtt` responses ignored `X-TIMESTAMP-MAP` and the media stream's `initPTS` (which only exists in `.ts`/`.m4s` media segments, not `.vtt`). Archive streams carry segment-relative timestamps (`00:00:00.000`–`00:00:06.000`) with large `X-TIMESTAMP-MAP=MPEGTS:...,LOCAL:00:00:00.000`, emit multi-line subtitles as separate simultaneous cues, and split cues across 6s segment cuts.
+
+**Solution (`platforms/yle/yle-injected.js`, `content/translation-queue.js`, `content/settings.js`, `content/subtitle-dom.js`, `content/ui-events.js`):**
+1. Replaced raw `.vtt` XHR/fetch parsing in `platforms/yle/yle-injected.js` with `TextTrack.prototype.addCue` interception (MAIN world, `document_start`) — capturing every cue after HLS.js has resolved `X-TIMESTAMP-MAP`, `initPTS`, discontinuities, and 33-bit PTS wraparound.
+2. Grouped simultaneous multi-line cues (same `startTime` within 1ms) into one rendered subtitle and merged contiguous identical-text segment-boundary continuations (gap ≤ 50ms) in both `yle-injected.js` and `mergeSubtitlesIntoNavigationCache()`.
+3. Extended auto-pause cue end-time lookup (`getActiveCueEndTime` and `resolveDisplayedSubtitleEndTimeFromActiveCues`) across contiguous segment boundaries, and synced cached `activeTrack.cues` on init and track switches (`fin` ↔ `swe`).
+
+**Key insight:** `TextTrack` cues are the single authoritative source of `video.currentTime`-aligned subtitle timing across all YLE streaming pipelines.
+
 ---
 
 ## Debugging Methodology

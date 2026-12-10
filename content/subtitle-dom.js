@@ -98,32 +98,54 @@ function resolveDisplayedSubtitleEndTimeFromActiveCues(displayedText, videoEleme
         const activeCues = track.activeCues;
         if (!activeCues || activeCues.length === 0)
             continue;
+        const activeGroups = [];
         for (let i = 0; i < activeCues.length; i++) {
             const cue = activeCues[i];
-            const cueText = typeof cue.text === "string" ? cue.text : "";
+            const rawCueText = typeof cue.text === "string" ? cue.text : "";
+            const cueText = typeof normalizeCueTextForTimeline === "function"
+                ? normalizeCueTextForTimeline(rawCueText)
+                : rawCueText.replace(/\n/g, " ").replace(/\s+/g, " ").trim();
             if (typeof cue.startTime !== "number" || typeof cue.endTime !== "number")
                 continue;
             if (!Number.isFinite(cue.startTime) || !Number.isFinite(cue.endTime))
                 continue;
-            bestActiveCue = pickLaterTimingCandidate(bestActiveCue, {
-                startTime: cue.startTime,
-                endTime: cue.endTime
-            });
-            if (subtitleTextsLikelyMatch(displayedText, cueText)) {
-                bestTextMatch = pickLaterTimingCandidate(bestTextMatch, {
+            const existingGroup = activeGroups.find(g => Math.abs(g.startTime - cue.startTime) <= 0.001);
+            if (existingGroup) {
+                if (cue.endTime > existingGroup.endTime) {
+                    existingGroup.endTime = cue.endTime;
+                }
+                if (cueText && !existingGroup.seenLineKeys.has(cueText.toLowerCase())) {
+                    existingGroup.seenLineKeys.add(cueText.toLowerCase());
+                    existingGroup.lines.push(cueText);
+                    existingGroup.text = existingGroup.lines.join(" ");
+                }
+            }
+            else {
+                activeGroups.push({
                     startTime: cue.startTime,
-                    endTime: cue.endTime
+                    endTime: cue.endTime,
+                    text: cueText,
+                    lines: cueText ? [cueText] : [],
+                    seenLineKeys: new Set(cueText ? [cueText.toLowerCase()] : []),
+                    track
                 });
             }
         }
+        for (const group of activeGroups) {
+            bestActiveCue = pickLaterTimingCandidate(bestActiveCue, group);
+            if (subtitleTextsLikelyMatch(displayedText, group.text)) {
+                bestTextMatch = pickLaterTimingCandidate(bestTextMatch, group);
+            }
+        }
     }
-    if (bestTextMatch) {
-        return bestTextMatch.endTime;
+    const chosen = bestTextMatch || bestActiveCue;
+    if (!chosen) {
+        return null;
     }
-    if (bestActiveCue) {
-        return bestActiveCue.endTime;
+    if (chosen.text && typeof extendContiguousCueEndTime === "function") {
+        return extendContiguousCueEndTime(chosen.track, chosen.startTime, chosen.endTime, chosen.text);
     }
-    return null;
+    return chosen.endTime;
 }
 function syncAutoPauseTimingFromDisplayedSubtitle(displayedText) {
     const videoElement = document.querySelector("video");

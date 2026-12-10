@@ -4,261 +4,199 @@ if (window.__yleDualSubVttInterceptorInstalled) {
 }
 window.__yleDualSubVttInterceptorInstalled = true;
 
-// ================================
-// SECTION: WebVTT Parser (YLE-focused)
-// ================================
+// ==================================================
+// Authoritative TextTrack Cue Capture (MAIN world)
+// ==================================================
+// YLE Areena's player (HLS.js) resolves X-TIMESTAMP-MAP, initPTS, 33-bit PTS
+// wraparound, and discontinuities before adding VTTCues via TextTrack.prototype.addCue.
+// Capturing cues here guarantees every subtitle carries exact video.currentTime-aligned
+// timestamps across both Elemental VOD and broadcast archive (?archive=1) streams.
 
-function parseVttTimestamp(value) {
-    const normalized = value.trim().replace(',', '.');
-    if (!normalized) {
-        return null;
-    }
-    const parts = normalized.split(':');
-    if (parts.length !== 2 && parts.length !== 3) {
-        return null;
-    }
-    let hours = 0;
-    let minutesPart;
-    let secondsPart;
-    if (parts.length === 3) {
-        [hours, minutesPart, secondsPart] = parts;
-    } else {
-        [minutesPart, secondsPart] = parts;
-    }
-    const [secondsOnly, millisOnly = '0'] = String(secondsPart).split('.');
-    const h = Number(hours);
-    const m = Number(minutesPart);
-    const s = Number(secondsOnly);
-    const ms = Number(String(millisOnly).padEnd(3, '0').slice(0, 3));
-    if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s) || !Number.isFinite(ms)) {
-        return null;
-    }
-    if (m < 0 || m > 59 || s < 0 || s > 59 || ms < 0 || ms > 999) {
-        return null;
-    }
-    return h * 3600 + m * 60 + s + ms / 1000;
+const SAME_START_EPSILON_SECONDS = 0.001;
+const CONTIGUOUS_CUE_GAP_SECONDS = 0.05;
+
+function normalizeCueText(rawText) {
+    return String(rawText || '')
+        .replace(/<\/?(?:c|i|b|u|ruby|rt|v|lang)(?:[.\s][^>]*)?>/gi, '')
+        .replace(/<[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\.[0-9]{3}>/g, '')
+        .replace(/\r\n?|\n/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
 }
 
-function parseCueTimingLine(line) {
-    const match = line.match(/^\s*([0-9:.,]+)\s+-->\s+([0-9:.,]+)/);
-    if (!match) {
-        return null;
+function normalizeSubtitleBatch(rawCues) {
+    if (!Array.isArray(rawCues) || rawCues.length === 0) {
+        return [];
     }
-    const startTime = parseVttTimestamp(match[1]);
-    const endTime = parseVttTimestamp(match[2]);
-    if (startTime === null || endTime === null || endTime <= startTime) {
-        return null;
+
+    // Stable sort by startTime preserves top-to-bottom line order for simultaneous cues.
+    const sorted = rawCues.slice().sort((a, b) => a.startTime - b.startTime);
+
+    // 1. Group simultaneous multi-line cues (same startTime) into one rendered subtitle.
+    const grouped = [];
+    for (const cue of sorted) {
+        const lineKey = cue.text.toLowerCase();
+        const prev = grouped[grouped.length - 1];
+        if (prev && Math.abs(cue.startTime - prev.startTime) <= SAME_START_EPSILON_SECONDS) {
+            if (cue.endTime > prev.endTime) {
+                prev.endTime = cue.endTime;
+            }
+            if (!prev.seenLineKeys.has(lineKey)) {
+                prev.seenLineKeys.add(lineKey);
+                prev.lines.push(cue.text);
+                prev.text = prev.lines.join(' ');
+            }
+            continue;
+        }
+        grouped.push({
+            startTime: cue.startTime,
+            endTime: cue.endTime,
+            text: cue.text,
+            lines: [cue.text],
+            seenLineKeys: new Set([lineKey]),
+        });
     }
-    return { startTime, endTime };
+
+    // 2. Merge contiguous segment-boundary continuations with identical text.
+    const merged = [];
+    for (const entry of grouped) {
+        const prev = merged[merged.length - 1];
+        if (prev &&
+            entry.startTime <= prev.endTime + CONTIGUOUS_CUE_GAP_SECONDS &&
+            entry.text.toLowerCase() === prev.text.toLowerCase()) {
+            prev.endTime = Math.max(prev.endTime, entry.endTime);
+            continue;
+        }
+        merged.push({
+            startTime: entry.startTime,
+            endTime: entry.endTime,
+            text: entry.text,
+        });
+    }
+
+    return merged;
 }
 
-function parseVttCues(vttText) {
-    const normalized = vttText
-        .replace(/\u0000/g, '\uFFFD')
-        .replace(/\r\n?/g, '\n')
-        .replace(/^\uFEFF/, '');
-    const blocks = normalized.split(/\n{2,}/);
-    const cues = [];
-    for (const block of blocks) {
-        if (!block.includes('-->')) {
-            continue;
-        }
-        const lines = block.split('\n').map(line => line.trimEnd());
-        const timingIndex = lines.findIndex(line => line.includes('-->'));
-        if (timingIndex < 0) {
-            continue;
-        }
-        const timing = parseCueTimingLine(lines[timingIndex]);
-        if (!timing) {
-            continue;
-        }
-        const text = lines
-            .slice(timingIndex + 1)
-            .join('\n')
-            .trim();
-        if (!text) {
-            continue;
-        }
-        cues.push({ startTime: timing.startTime, endTime: timing.endTime, text });
-    }
-    cues.sort((a, b) => (a.startTime - b.startTime) || (a.endTime - b.endTime));
-    return cues;
-}
-
-// ================================
-// End section
-// ================================
-
-const decoder = new TextDecoder("utf-8");
-
-let vttSessionGeneration = 0;
+let cueSessionGeneration = 0;
 let contentScriptReady = false;
-const bufferedVttBatches = [];
+const bufferedCueBatches = [];
 
-function isVttUrl(rawUrl) {
-    if (!rawUrl || typeof rawUrl !== 'string') {
-        return false;
+let pendingMicrotaskCues = [];
+let pendingMicrotaskGeneration = 0;
+let microtaskFlushScheduled = false;
+
+function scheduleMicrotask(fn) {
+    if (typeof queueMicrotask === 'function') {
+        queueMicrotask(fn);
+        return;
     }
-    try {
-        const parsed = new URL(rawUrl, location.href);
-        return parsed.pathname.toLowerCase().endsWith('.vtt');
-    }
-    catch {
-        const withoutQuery = rawUrl.split(/[?#]/)[0].toLowerCase();
-        return withoutQuery.endsWith('.vtt');
-    }
+    Promise.resolve().then(fn);
 }
 
-function extractRequestUrl(input) {
-    if (typeof input === 'string') {
-        return input;
-    }
-    if (typeof URL !== 'undefined' && input instanceof URL) {
-        return input.href;
-    }
-    if (input && typeof input.url === 'string') {
-        return input.url;
-    }
-    return '';
-}
-
-function decodeXhrResponseText(xhr) {
-    if (typeof xhr.response === 'string') {
-        return xhr.response;
-    }
-    if (xhr.response instanceof ArrayBuffer || ArrayBuffer.isView(xhr.response)) {
-        return decoder.decode(xhr.response);
-    }
-    if (typeof xhr.responseText === 'string') {
-        return xhr.responseText;
-    }
-    return '';
-}
-
-function collectSubtitlesFromVttText(vttText) {
-    const subtitles = [];
-
-    for (const cue of parseVttCues(vttText)) {
-        const subtitle = cue.text.replace(/\n/g, " ").replace(/\s+/g, " ").trim();
-        if (subtitle.length > 0) {
-            subtitles.push({
-                text: subtitle,
-                startTime: cue.startTime,
-                endTime: cue.endTime
-            });
-        }
-    }
-
-    return subtitles;
-}
-
-function dispatchBatchTranslation(subtitles, requestGeneration = vttSessionGeneration) {
-    if (subtitles.length === 0 || requestGeneration !== vttSessionGeneration) {
+function dispatchBatchTranslation(subtitles, requestGeneration = cueSessionGeneration) {
+    if (subtitles.length === 0 || requestGeneration !== cueSessionGeneration) {
         return;
     }
 
     if (!contentScriptReady) {
-        bufferedVttBatches.push({ subtitles, generation: requestGeneration });
+        bufferedCueBatches.push({ subtitles, generation: requestGeneration });
         return;
     }
 
-    const batchEvent = new CustomEvent("sendBatchTranslationEvent", {
+    const batchEvent = new CustomEvent('sendBatchTranslationEvent', {
         bubbles: true,
         cancelable: true,
         detail: {
-            subtitles
-        }
+            subtitles,
+        },
     });
     document.dispatchEvent(batchEvent);
 }
 
+function flushPendingMicrotaskCues() {
+    microtaskFlushScheduled = false;
+    if (pendingMicrotaskCues.length === 0) {
+        return;
+    }
+    const generation = pendingMicrotaskGeneration;
+    const rawCues = pendingMicrotaskCues;
+    pendingMicrotaskCues = [];
+    if (generation !== cueSessionGeneration) {
+        return;
+    }
+    const subtitles = normalizeSubtitleBatch(rawCues);
+    dispatchBatchTranslation(subtitles, generation);
+}
+
 document.addEventListener('dscContentReady', () => {
     contentScriptReady = true;
-    if (bufferedVttBatches.length > 0) {
-        const pending = bufferedVttBatches.splice(0, bufferedVttBatches.length);
+    if (bufferedCueBatches.length > 0) {
+        const pending = bufferedCueBatches.splice(0, bufferedCueBatches.length);
         for (const item of pending) {
-            if (item.generation === vttSessionGeneration) {
+            if (item.generation === cueSessionGeneration) {
                 dispatchBatchTranslation(item.subtitles, item.generation);
             }
         }
     }
+    if (pendingMicrotaskCues.length > 0) {
+        flushPendingMicrotaskCues();
+    }
 });
 
 document.addEventListener('dscResetVttSession', () => {
-    vttSessionGeneration += 1;
-    bufferedVttBatches.length = 0;
+    cueSessionGeneration += 1;
+    bufferedCueBatches.length = 0;
+    pendingMicrotaskCues = [];
 });
 
-(function () {
-    const XHR = XMLHttpRequest.prototype;
+(function installTextTrackCueCapture() {
+    if (typeof TextTrack === 'undefined' || !TextTrack.prototype || typeof TextTrack.prototype.addCue !== 'function') {
+        return;
+    }
 
-    const open = XHR.open;
-    const send = XHR.send;
+    const originalAddCue = TextTrack.prototype.addCue;
 
-    XHR.open = function (method, url) {
-        this._method = method;
-        this._url = typeof url === 'string' ? url : (url && typeof url.href === 'string' ? url.href : '');
-        return open.apply(this, arguments);
-    };
+    TextTrack.prototype.addCue = function (cue) {
+        const result = originalAddCue.apply(this, arguments);
 
-    XHR.send = function (_postData) {
-        const requestGeneration = vttSessionGeneration;
-        const requestedUrl = this._url;
+        try {
+            if (this.kind === 'metadata' || this.kind === 'chapters' || this.mode === 'disabled') {
+                return result;
+            }
+            if (!cue || typeof cue.text !== 'string') {
+                return result;
+            }
+            const startTime = cue.startTime;
+            const endTime = cue.endTime;
+            if (typeof startTime !== 'number' || !Number.isFinite(startTime) ||
+                typeof endTime !== 'number' || !Number.isFinite(endTime) ||
+                endTime <= startTime) {
+                return result;
+            }
+            const text = normalizeCueText(cue.text);
+            if (!text) {
+                return result;
+            }
 
-        if (isVttUrl(requestedUrl)) {
-            const onLoad = () => {
-                this.removeEventListener("load", onLoad);
-                if (requestGeneration !== vttSessionGeneration) {
-                    return;
-                }
-                try {
-                    const fullVttFileResponseText = decodeXhrResponseText(this);
-                    if (!fullVttFileResponseText) {
-                        return;
-                    }
-                    const allSubtitles = collectSubtitlesFromVttText(fullVttFileResponseText);
-                    dispatchBatchTranslation(allSubtitles, requestGeneration);
-                } catch (e) {
-                    console.error("YleDualSubExtension: Failed to parse VTT file:", e);
-                }
-            };
-            this.addEventListener("load", onLoad);
-        }
+            if (pendingMicrotaskCues.length === 0) {
+                pendingMicrotaskGeneration = cueSessionGeneration;
+            }
+            else if (pendingMicrotaskGeneration !== cueSessionGeneration) {
+                pendingMicrotaskCues = [];
+                pendingMicrotaskGeneration = cueSessionGeneration;
+            }
 
-        return send.apply(this, arguments);
-    };
-})();
-
-// Also intercept fetch API for VTT files (modern video players often use fetch)
-(function () {
-    const originalFetch = window.fetch;
-
-    window.fetch = async function (input) {
-        const requestGeneration = vttSessionGeneration;
-        const url = extractRequestUrl(input);
-        const response = await originalFetch.apply(this, arguments);
-
-        if (isVttUrl(url) && requestGeneration === vttSessionGeneration) {
-            try {
-                // Clone before returning so we never delay or consume the page's response stream.
-                const clonedResponse = response.clone();
-                clonedResponse.text()
-                    .then((text) => {
-                        if (requestGeneration !== vttSessionGeneration) {
-                            return;
-                        }
-                        const allSubtitles = collectSubtitlesFromVttText(text);
-                        dispatchBatchTranslation(allSubtitles, requestGeneration);
-                    })
-                    .catch((e) => {
-                        console.error("YleDualSubExtension: [fetch] Failed to parse VTT file:", e);
-                    });
-            } catch (e) {
-                console.error("YleDualSubExtension: [fetch] Failed to clone VTT response:", e);
+            pendingMicrotaskCues.push({ startTime, endTime, text });
+            if (!microtaskFlushScheduled) {
+                microtaskFlushScheduled = true;
+                scheduleMicrotask(flushPendingMicrotaskCues);
             }
         }
+        catch (e) {
+            console.error('YleDualSubExtension: Failed to capture TextTrack cue:', e);
+        }
 
-        return response;
+        return result;
     };
 })();
 })();

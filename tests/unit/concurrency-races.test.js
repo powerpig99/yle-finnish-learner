@@ -536,7 +536,7 @@ describe('RC-6: hideTooltip() timer isolation & word translation targetLanguage 
     });
 });
 
-describe('RC-7: MAIN-world VTT interceptor buffering, reset, and stale fetch dropping', () => {
+describe('RC-7: MAIN-world TextTrack cue capture buffering, normalization, reset, and track sync', () => {
     function buildYleInjectedHarness() {
         const bus = createEventBus();
         const dispatched = [];
@@ -546,34 +546,23 @@ describe('RC-7: MAIN-world VTT interceptor buffering, reset, and stale fetch dro
             return origDispatch(event);
         };
 
-        let fetchHandler = async () => ({
-            clone: () => ({ text: async () => '' }),
-        });
-
-        class FakeXHR {
-            open(method, url) {
-                this._openArgs = [method, url];
+        class FakeTextTrack {
+            constructor({ kind = 'subtitles', language = 'fin', mode = 'hidden' } = {}) {
+                this.kind = kind;
+                this.language = language;
+                this.mode = mode;
+                this.cues = [];
             }
-            send() {}
-            addEventListener(type, fn) {
-                this._listeners = this._listeners || {};
-                this._listeners[type] = fn;
-            }
-            removeEventListener(type) {
-                if (this._listeners) delete this._listeners[type];
+            addCue(cue) {
+                this.cues.push(cue);
             }
         }
 
         const context = {
             console: { ...console, error: () => {}, warn: () => {}, info: () => {} },
-            URL,
-            TextDecoder,
-            location: { href: 'https://areena.yle.fi/1-123' },
+            queueMicrotask,
             document: bus,
-            XMLHttpRequest: FakeXHR,
-            Request: class Request {
-                constructor(url) { this.url = url; }
-            },
+            TextTrack: FakeTextTrack,
             CustomEvent: class CustomEvent {
                 constructor(type, init = {}) {
                     this.type = type;
@@ -583,7 +572,6 @@ describe('RC-7: MAIN-world VTT interceptor buffering, reset, and stale fetch dro
             window: {},
         };
         context.window = context;
-        context.fetch = async (input) => fetchHandler(input);
 
         vm.createContext(context);
         vm.runInContext(readSource('platforms/yle/yle-injected.js'), context, { filename: 'yle-injected.js' });
@@ -591,67 +579,165 @@ describe('RC-7: MAIN-world VTT interceptor buffering, reset, and stale fetch dro
         return {
             context,
             dispatched,
-            setFetchHandler: (fn) => { fetchHandler = fn; },
+            FakeTextTrack,
         };
     }
 
-    test('buffers early query-string VTT fetches until dscContentReady and drops stale fetches on dscResetVttSession', async () => {
-        const { context, dispatched, setFetchHandler } = buildYleInjectedHarness();
-        let resolveStaleVtt;
-        setFetchHandler(async (input) => {
-            const url = typeof input === 'string' ? input : input.href;
-            if (url.includes('early.vtt')) {
-                return {
-                    clone: () => ({
-                        text: async () => 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nMinä olen täällä tänään\n',
-                    }),
-                };
-            }
-            if (url.includes('stale.vtt')) {
-                return {
-                    clone: () => ({
-                        text: () => new Promise((resolve) => {
-                            resolveStaleVtt = () => resolve('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nVanha jakso\n');
-                        }),
-                    }),
-                };
-            }
-            return {
-                clone: () => ({
-                    text: async () => 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nJag är här idag också\n',
-                }),
-            };
-        });
+    test('buffers early TextTrack cues until dscContentReady, groups multi-line archive cues, ignores disabled/metadata tracks, and drops stale cues on dscResetVttSession', async () => {
+        const { context, dispatched, FakeTextTrack } = buildYleInjectedHarness();
+        const activeTrack = new FakeTextTrack({ kind: 'subtitles', language: 'fin', mode: 'hidden' });
+        const metadataTrack = new FakeTextTrack({ kind: 'metadata', language: '', mode: 'hidden' });
+        const disabledTrack = new FakeTextTrack({ kind: 'subtitles', language: 'swe', mode: 'disabled' });
 
-        // Early fetch with query string before content script is ready (e.g. English intro theme song)
-        await context.fetch('https://cdn.yle.fi/subtitles/early.vtt?token=xyz');
-        await new Promise((r) => setTimeout(r, 10));
+        // Metadata and disabled tracks must be ignored
+        metadataTrack.addCue({ startTime: 0, endTime: 10, text: 'id3 payload' });
+        disabledTrack.addCue({ startTime: 5, endTime: 8, text: 'Svenska' });
+
+        // Early cues added before dscContentReady (multi-line archive cues split across 6s segment boundary + WebVTT tags)
+        activeTrack.addCue({ startTime: 39.482, endTime: 42.08, text: '<i>Hyvää huomenta</i>' });
+        activeTrack.addCue({ startTime: 39.482, endTime: 42.08, text: 'ja tervetuloa Ylen aamun seuraan.' });
+        activeTrack.addCue({ startTime: 42.08, endTime: 43.701, text: 'Hyvää huomenta' });
+        activeTrack.addCue({ startTime: 42.08, endTime: 43.701, text: 'ja tervetuloa Ylen aamun seuraan.' });
+
+        await Promise.resolve();
+        await Promise.resolve();
         assert.equal(dispatched.filter((e) => e.type === 'sendBatchTranslationEvent').length, 0);
 
-        // Content script signals ready -> buffered batch flushes without heuristic language spoofing
+        // Content script signals ready -> buffered batch flushes with grouped & merged aligned cue timing
         context.document.dispatchEvent(new context.CustomEvent('dscContentReady'));
         const batchesAfterReady = dispatched.filter((e) => e.type === 'sendBatchTranslationEvent');
         assert.equal(batchesAfterReady.length, 1);
-        assert.equal(batchesAfterReady[0].detail.subtitles[0].text, 'Minä olen täällä tänään');
+        assert.deepEqual(JSON.parse(JSON.stringify(batchesAfterReady[0].detail.subtitles)), [
+            {
+                startTime: 39.482,
+                endTime: 43.701,
+                text: 'Hyvää huomenta ja tervetuloa Ylen aamun seuraan.',
+            },
+        ]);
         assert.equal(
             dispatched.filter((e) => e.type === 'yleSourceLanguageDetected').length,
             0,
-            'VTT interceptor must not guess source language from lyric/intro cues'
+            'Cue interceptor must not guess source language from subtitle text'
         );
 
-        // Start a VTT fetch, then navigate (dscResetVttSession) before it finishes
-        await context.fetch(new URL('https://cdn.yle.fi/subtitles/stale.vtt?sig=1'));
+        // Cues queued in microtask before dscResetVttSession must be dropped
+        activeTrack.addCue({ startTime: 50.0, endTime: 52.0, text: 'Vanha jakso' });
         context.document.dispatchEvent(new context.CustomEvent('dscResetVttSession'));
-        resolveStaleVtt();
-        await new Promise((r) => setTimeout(r, 10));
-        assert.equal(dispatched.filter((e) => e.type === 'sendBatchTranslationEvent').length, 1, 'Stale VTT must be dropped');
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(dispatched.filter((e) => e.type === 'sendBatchTranslationEvent').length, 1, 'Stale queued cue must be dropped');
 
-        // New episode VTT dispatches cleanly under new generation
-        await context.fetch('https://cdn.yle.fi/subtitles/new-ep.vtt?sig=2');
-        await new Promise((r) => setTimeout(r, 10));
+        // New episode cue dispatches cleanly under new generation
+        activeTrack.addCue({ startTime: 13.921, endTime: 17.881, text: 'Uusi jakso\nalkaa nyt.' });
+        await Promise.resolve();
+        await Promise.resolve();
         const batchesFinal = dispatched.filter((e) => e.type === 'sendBatchTranslationEvent');
         assert.equal(batchesFinal.length, 2);
-        assert.equal(batchesFinal[1].detail.subtitles[0].text, 'Jag är här idag också');
+        assert.deepEqual(JSON.parse(JSON.stringify(batchesFinal[1].detail.subtitles)), [
+            {
+                startTime: 13.921,
+                endTime: 17.881,
+                text: 'Uusi jakso alkaa nyt.',
+            },
+        ]);
+    });
+
+    test('syncs cached TextTrack cues on init and when switching subtitle tracks', async () => {
+        const bus = createEventBus();
+        const trackBus = createEventBus();
+        const videoBus = createEventBus();
+        const syncedBatches = [];
+        const tracks = [
+            {
+                kind: 'subtitles',
+                language: 'fin',
+                mode: 'hidden',
+                cues: [
+                    { startTime: 39.482, endTime: 42.08, text: 'Hyvää huomenta' },
+                    { startTime: 39.482, endTime: 42.08, text: 'ja tervetuloa.' },
+                    { startTime: 42.08, endTime: 43.701, text: 'Hyvää huomenta' },
+                    { startTime: 42.08, endTime: 43.701, text: 'ja tervetuloa.' },
+                ],
+                activeCues: [],
+            },
+            {
+                kind: 'subtitles',
+                language: 'swe',
+                mode: 'disabled',
+                cues: [
+                    { startTime: 10.0, endTime: 13.5, text: 'God morgon' },
+                ],
+                activeCues: [],
+            },
+        ];
+        const textTracks = Object.assign(tracks, {
+            addEventListener: trackBus.addEventListener.bind(trackBus),
+        });
+        const video = {
+            currentTime: 0,
+            playbackRate: 1,
+            paused: true,
+            textTracks,
+            addEventListener: videoBus.addEventListener.bind(videoBus),
+        };
+
+        const context = {
+            console: { ...console, error: () => {}, warn: () => {}, info: () => {} },
+            document: {
+                querySelector: (sel) => (sel === 'video' ? video : null),
+                getElementById: () => null,
+                head: { appendChild: () => {} },
+                createElement: () => ({ id: '', textContent: '' }),
+                dispatchEvent: bus.dispatchEvent.bind(bus),
+            },
+            chrome: {
+                runtime: { id: 'test-id' },
+                storage: {
+                    sync: { get: async () => ({ targetLanguage: 'EN-US', dualSubEnabled: true }) },
+                    onChanged: { addListener: () => {} },
+                },
+            },
+            ControlIntegration: {
+                setTargetLanguage: () => {},
+                updateState: () => {},
+            },
+            handleBatchTranslation: async (subtitles) => {
+                syncedBatches.push(subtitles);
+            },
+            CustomEvent: class CustomEvent {
+                constructor(type, init = {}) {
+                    this.type = type;
+                    this.detail = init.detail;
+                }
+            },
+        };
+        vm.createContext(context);
+        vm.runInContext(readSource('utils.js'), context, { filename: 'utils.js' });
+        vm.runInContext(readSource('content/settings.js'), context, { filename: 'settings.js' });
+
+        context.setupVideoSpeedControl();
+        assert.equal(syncedBatches.length, 1);
+        assert.deepEqual(JSON.parse(JSON.stringify(syncedBatches[0])), [
+            { startTime: 39.482, endTime: 43.701, text: 'Hyvää huomenta ja tervetuloa.' },
+        ]);
+
+        // Switch fin -> swe: syncs Swedish cached cues
+        tracks[0].mode = 'disabled';
+        tracks[1].mode = 'hidden';
+        trackBus.dispatchEvent({ type: 'change' });
+        assert.equal(syncedBatches.length, 2);
+        assert.deepEqual(JSON.parse(JSON.stringify(syncedBatches[1])), [
+            { startTime: 10.0, endTime: 13.5, text: 'God morgon' },
+        ]);
+
+        // Switch swe -> fin: immediately re-syncs cached Finnish cues
+        tracks[1].mode = 'disabled';
+        tracks[0].mode = 'hidden';
+        trackBus.dispatchEvent({ type: 'change' });
+        assert.equal(syncedBatches.length, 3);
+        assert.deepEqual(JSON.parse(JSON.stringify(syncedBatches[2])), [
+            { startTime: 39.482, endTime: 43.701, text: 'Hyvää huomenta ja tervetuloa.' },
+        ]);
     });
 
     test('authoritative video.textTracks language ignores metadata tracks, skips spurious emit on CC off, resets on loadstart, and updates on track switch', () => {

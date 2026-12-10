@@ -375,6 +375,23 @@ describe('translation queue non-translatable subtitle handling', () => {
         assert.match(entry?.error || '', /language label/i);
     });
 
+    test('markTranslationSuccess allows dash-prefixed dialogue translations without misclassifying them as language labels', () => {
+        const { context } = buildTranslationQueueHarness();
+        const original = '-Rauhanpalkinto luovutetaan siis tänään Oslossa -';
+        const translated = '- So the Peace Prize will be presented today in Oslo -';
+        const key = toTranslationKey(original);
+        context.detectedSourceLanguage = 'fi';
+        context.targetLanguage = 'EN-US';
+        context.subtitleState.set(key, { status: 'pending', updatedAt: Date.now() });
+
+        const updated = context.markTranslationSuccess(original, translated);
+
+        assert.equal(updated, true);
+        const entry = context.subtitleState.get(key);
+        assert.equal(entry?.status, 'success');
+        assert.equal(entry?.text, translated);
+    });
+
     test('markTranslationSuccess allows language-name translations for short source subtitles', () => {
         const { context } = buildTranslationQueueHarness();
         const key = toTranslationKey('suomea');
@@ -815,6 +832,38 @@ describe('translation queue non-translatable subtitle handling', () => {
             ),
             true
         );
+    });
+
+    test('mergeSubtitlesIntoNavigationCache groups simultaneous lines and merges contiguous segment-boundary continuations across batches', () => {
+        const { context, setSubtitlesCalls } = buildTranslationQueueHarness();
+
+        // Segment 1 arrives with split two-line cue ending at 6s boundary 42.08
+        context.mergeSubtitlesIntoNavigationCache([
+            { startTime: 39.482, endTime: 42.08, text: 'Hyvää huomenta' },
+            { startTime: 39.482, endTime: 42.08, text: 'ja tervetuloa Ylen aamun seuraan.' },
+        ]);
+        // Segment 2 arrives with continuation 42.08 -> 43.701 + next distinct cue
+        context.mergeSubtitlesIntoNavigationCache([
+            { startTime: 42.08, endTime: 43.701, text: 'Hyvää huomenta ja tervetuloa Ylen aamun seuraan.' },
+            { startTime: 43.701, endTime: 45.848, text: '-Huomenta.' },
+        ]);
+        // Separate identical cue with >50ms gap must NOT merge
+        context.mergeSubtitlesIntoNavigationCache([
+            { startTime: 46.0, endTime: 47.0, text: '-Huomenta.' },
+        ]);
+
+        assert.deepEqual(JSON.parse(JSON.stringify(context.fullSubtitles)), [
+            { startTime: 39.482, endTime: 43.701, text: 'Hyvää huomenta ja tervetuloa Ylen aamun seuraan.' },
+            { startTime: 43.701, endTime: 45.848, text: '-Huomenta.' },
+            { startTime: 46.0, endTime: 47.0, text: '-Huomenta.' },
+        ]);
+        assert.equal(setSubtitlesCalls.length, 3);
+
+        // clearNavigationSubtitleCache clears only navigation cache without dropping currentMovieName
+        context.currentMovieName = 'Ylen aamu';
+        context.clearNavigationSubtitleCache();
+        assert.equal(context.fullSubtitles.length, 0);
+        assert.equal(context.currentMovieName, 'Ylen aamu');
     });
 
 });

@@ -226,11 +226,33 @@ function isKnownSourceOrTargetLanguageLabel(text) {
     if (!normalizedText) {
         return false;
     }
-    // Treat only simple label-like output as a language label, not normal subtitle sentences.
-    if (!/^[\p{L}\s()/-]+$/u.test(normalizedText)) {
+    // Treat only short label-like output starting with a letter as a language label
+    // (e.g. "Finnish", "EN-US", "Chinese (Simplified)"), never dialogue lines
+    // starting with a speaker dash like "- So the Peace Prize...".
+    if (!/^\p{L}[\p{L}\s()/-]*$/u.test(normalizedText) || countLetterWords(normalizedText) > 3) {
         return false;
     }
-    const normalizedCandidateLanguage = normalizeLanguageCode(normalizedText);
+    const lower = normalizedText.toLowerCase();
+    let normalizedCandidateLanguage = null;
+    if (typeof LANGUAGE_CODE_MAP !== 'undefined' && LANGUAGE_CODE_MAP) {
+        if (LANGUAGE_CODE_MAP[lower]) {
+            normalizedCandidateLanguage = LANGUAGE_CODE_MAP[lower];
+        }
+        else if (/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/.test(lower)) {
+            normalizedCandidateLanguage = LANGUAGE_CODE_MAP[lower.split('-')[0]] || normalizeLanguageCode(lower);
+        }
+        else if (typeof LANGUAGE_DISPLAY_NAMES !== 'undefined' && LANGUAGE_DISPLAY_NAMES) {
+            for (const [code, displayName] of Object.entries(LANGUAGE_DISPLAY_NAMES)) {
+                if (displayName.toLowerCase() === lower) {
+                    normalizedCandidateLanguage = normalizeLanguageCode(code);
+                    break;
+                }
+            }
+        }
+    }
+    else if (!/\s/.test(lower) || countLetterWords(normalizedText) === 1) {
+        normalizedCandidateLanguage = normalizeLanguageCode(lower);
+    }
     if (!normalizedCandidateLanguage) {
         return false;
     }
@@ -524,9 +546,14 @@ let isBatchTranslating = false;
 const pendingBatchSubtitles = [];
 let batchTranslationProgress = { current: 0, total: 0 };
 let hasShownBatchTranslationIndicator = false;
-function buildFullSubtitleKey(startTime, endTime, text) {
-    return `${startTime.toFixed(3)}|${endTime.toFixed(3)}|${toTranslationKey(text)}`;
+const NAVIGATION_SAME_START_EPSILON = 0.001;
+const NAVIGATION_CONTIGUOUS_GAP_SECONDS = 0.05;
+
+function clearNavigationSubtitleCache() {
+    fullSubtitles.length = 0;
+    ControlIntegration.setSubtitles(fullSubtitles);
 }
+
 function resetNavigationSubtitleTimeline() {
     clearSubtitleTranslationState();
     if (typeof currentMovieName !== 'undefined') {
@@ -535,43 +562,97 @@ function resetNavigationSubtitleTimeline() {
     if (typeof clearRecentSubtitleContext === 'function') {
         clearRecentSubtitleContext();
     }
-    fullSubtitles.length = 0;
-    ControlIntegration.setSubtitles(fullSubtitles);
+    clearNavigationSubtitleCache();
     if (typeof document?.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
         document.dispatchEvent(new CustomEvent('dscResetVttSession'));
     }
 }
+
 function mergeSubtitlesIntoNavigationCache(subtitles) {
     if (!Array.isArray(subtitles) || subtitles.length === 0) {
         return;
     }
-    let hasTimedSubtitles = false;
+    const validIncoming = [];
     for (const sub of subtitles) {
-        if (sub.startTime !== undefined && sub.endTime !== undefined) {
-            hasTimedSubtitles = true;
-            break;
-        }
-    }
-    if (!hasTimedSubtitles) {
-        return;
-    }
-    const existingFullSubtitleKeys = new Set(fullSubtitles.map(sub => buildFullSubtitleKey(sub.startTime, sub.endTime, sub.text)));
-    let didAdd = false;
-    for (const sub of subtitles) {
-        if (sub.startTime === undefined || sub.endTime === undefined) {
+        if (typeof sub?.startTime !== 'number' || !Number.isFinite(sub.startTime) ||
+            typeof sub?.endTime !== 'number' || !Number.isFinite(sub.endTime) ||
+            sub.endTime <= sub.startTime) {
             continue;
         }
-        const fullSubtitleKey = buildFullSubtitleKey(sub.startTime, sub.endTime, sub.text);
-        if (!existingFullSubtitleKeys.has(fullSubtitleKey)) {
-            existingFullSubtitleKeys.add(fullSubtitleKey);
-            fullSubtitles.push({ startTime: sub.startTime, endTime: sub.endTime, text: sub.text });
-            didAdd = true;
+        const normalizedText = normalizeSubtitleText(sub.text);
+        if (!normalizedText) {
+            continue;
         }
+        validIncoming.push({
+            startTime: sub.startTime,
+            endTime: sub.endTime,
+            text: normalizedText,
+        });
     }
-    if (!didAdd) {
+    if (validIncoming.length === 0) {
         return;
     }
-    fullSubtitles.sort((a, b) => a.startTime - b.startTime);
+
+    const previousSnapshot = fullSubtitles
+        .map(sub => `${sub.startTime.toFixed(3)}|${sub.endTime.toFixed(3)}|${toTranslationKey(sub.text)}`)
+        .join('\n');
+
+    const combined = fullSubtitles.map(sub => ({
+        startTime: sub.startTime,
+        endTime: sub.endTime,
+        text: sub.text,
+    }));
+    for (const sub of validIncoming) {
+        combined.push(sub);
+    }
+
+    // Stable sort by startTime preserves top-to-bottom line order for simultaneous cues.
+    combined.sort((a, b) => a.startTime - b.startTime);
+
+    // 1. Group simultaneous cues (same startTime) and deduplicate repeated lines.
+    const grouped = [];
+    for (const sub of combined) {
+        const subKey = toTranslationKey(sub.text);
+        const prev = grouped[grouped.length - 1];
+        if (prev && Math.abs(sub.startTime - prev.startTime) <= NAVIGATION_SAME_START_EPSILON) {
+            if (sub.endTime > prev.endTime) {
+                prev.endTime = sub.endTime;
+            }
+            const prevKey = toTranslationKey(prev.text);
+            if (subKey !== prevKey && !prevKey.includes(subKey)) {
+                if (subKey.includes(prevKey)) {
+                    prev.text = sub.text;
+                }
+                else {
+                    prev.text = `${prev.text} ${sub.text}`;
+                }
+            }
+            continue;
+        }
+        grouped.push(sub);
+    }
+
+    // 2. Merge contiguous segment-boundary continuations with identical normalized text.
+    const merged = [];
+    for (const sub of grouped) {
+        const prev = merged[merged.length - 1];
+        if (prev &&
+            sub.startTime <= prev.endTime + NAVIGATION_CONTIGUOUS_GAP_SECONDS &&
+            toTranslationKey(sub.text) === toTranslationKey(prev.text)) {
+            prev.endTime = Math.max(prev.endTime, sub.endTime);
+            continue;
+        }
+        merged.push(sub);
+    }
+
+    const nextSnapshot = merged
+        .map(sub => `${sub.startTime.toFixed(3)}|${sub.endTime.toFixed(3)}|${toTranslationKey(sub.text)}`)
+        .join('\n');
+    if (nextSnapshot === previousSnapshot) {
+        return;
+    }
+
+    fullSubtitles.splice(0, fullSubtitles.length, ...merged);
     // Sync ACCUMULATED subtitles with ControlIntegration for skip/repeat functionality
     // Note: Call setSubtitles even if panel isn't mounted yet - it just stores the data
     ControlIntegration.setSubtitles(fullSubtitles);

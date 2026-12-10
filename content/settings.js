@@ -157,9 +157,26 @@ function setupVideoSpeedControl() {
         const initialTrack = getActiveCaptionTrack();
         let _ccWasActive = Boolean(initialTrack);
         let _lastTrackLanguage = readActiveTrackLanguage(initialTrack);
+        let _lastSyncedTrack = null;
+        const syncActiveTrackCues = (track) => {
+            if (!track || track === _lastSyncedTrack) {
+                return;
+            }
+            _lastSyncedTrack = track;
+            if (typeof handleBatchTranslation !== 'function') {
+                return;
+            }
+            const existingSubtitles = collectSubtitlesFromTextTrack(track);
+            if (existingSubtitles.length > 0) {
+                handleBatchTranslation(existingSubtitles).catch((error) => {
+                    console.error("YleDualSubExtension: Error syncing active TextTrack cues:", error);
+                });
+            }
+        };
         video.addEventListener('loadstart', () => {
             const previousTitle = typeof currentMovieName === 'string' ? currentMovieName : lastKnownMovieTitle;
             _lastTrackLanguage = null;
+            _lastSyncedTrack = null;
             detectedSourceLanguage = null;
             primeAutoPauseNavigationTarget(null);
             setCurrentSubtitleEndTime(null);
@@ -192,6 +209,10 @@ function setupVideoSpeedControl() {
                     _lastTrackLanguage = nextTrackLanguage;
                     emitSourceLanguage(nextTrackLanguage);
                 }
+                syncActiveTrackCues(activeTrack);
+            }
+            else {
+                _lastSyncedTrack = null;
             }
             if (ccActive === _ccWasActive)
                 return;
@@ -203,6 +224,9 @@ function setupVideoSpeedControl() {
             emitSourceLanguage(_lastTrackLanguage);
         }
         emitCcState(_ccWasActive, 'init');
+        if (initialTrack) {
+            syncActiveTrackCues(initialTrack);
+        }
         video.textTracks.addEventListener('change', () => syncCcState('change'));
         video.textTracks.addEventListener('addtrack', () => syncCcState('addtrack'));
         video.textTracks.addEventListener('removetrack', () => syncCcState('removetrack'));
@@ -288,6 +312,99 @@ function handleVideoSeekedForAutoPause() {
         scheduleAutoPause();
     }
 }
+function normalizeCueTextForTimeline(rawText) {
+    return String(rawText || '')
+        .replace(/<\/?(?:c|i|b|u|ruby|rt|v|lang)(?:[.\s][^>]*)?>/gi, '')
+        .replace(/<[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\.[0-9]{3}>/g, '')
+        .replace(/\r\n?|\n/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+function collectSubtitlesFromTextTrack(track) {
+    const cues = track?.cues;
+    if (!cues || cues.length === 0) {
+        return [];
+    }
+    const rawCues = [];
+    for (let i = 0; i < cues.length; i++) {
+        const cue = cues[i];
+        if (!cue || typeof cue.text !== 'string')
+            continue;
+        if (typeof cue.startTime !== 'number' || !Number.isFinite(cue.startTime))
+            continue;
+        if (typeof cue.endTime !== 'number' || !Number.isFinite(cue.endTime))
+            continue;
+        if (cue.endTime <= cue.startTime)
+            continue;
+        const text = normalizeCueTextForTimeline(cue.text);
+        if (!text)
+            continue;
+        rawCues.push({ startTime: cue.startTime, endTime: cue.endTime, text });
+    }
+    if (rawCues.length === 0) {
+        return [];
+    }
+    rawCues.sort((a, b) => a.startTime - b.startTime);
+    const grouped = [];
+    for (const cue of rawCues) {
+        const lineKey = cue.text.toLowerCase();
+        const prev = grouped[grouped.length - 1];
+        if (prev && Math.abs(cue.startTime - prev.startTime) <= 0.001) {
+            if (cue.endTime > prev.endTime) {
+                prev.endTime = cue.endTime;
+            }
+            if (!prev.seenLineKeys.has(lineKey)) {
+                prev.seenLineKeys.add(lineKey);
+                prev.lines.push(cue.text);
+                prev.text = prev.lines.join(' ');
+            }
+            continue;
+        }
+        grouped.push({
+            startTime: cue.startTime,
+            endTime: cue.endTime,
+            text: cue.text,
+            lines: [cue.text],
+            seenLineKeys: new Set([lineKey]),
+        });
+    }
+    const merged = [];
+    for (const entry of grouped) {
+        const prev = merged[merged.length - 1];
+        if (prev &&
+            entry.startTime <= prev.endTime + 0.05 &&
+            entry.text.toLowerCase() === prev.text.toLowerCase()) {
+            prev.endTime = Math.max(prev.endTime, entry.endTime);
+            continue;
+        }
+        merged.push({
+            startTime: entry.startTime,
+            endTime: entry.endTime,
+            text: entry.text,
+        });
+    }
+    return merged;
+}
+function extendContiguousCueEndTime(track, startTime, endTime, normalizedText) {
+    if (!track?.cues || track.cues.length === 0 || !normalizedText) {
+        return endTime;
+    }
+    const targetKey = normalizedText.toLowerCase();
+    const groups = collectSubtitlesFromTextTrack(track);
+    let extendedEndTime = endTime;
+    for (const group of groups) {
+        if (group.endTime <= extendedEndTime) {
+            continue;
+        }
+        if (group.startTime > extendedEndTime + 0.05) {
+            break;
+        }
+        if (group.text.toLowerCase() === targetKey) {
+            extendedEndTime = group.endTime;
+        }
+    }
+    return extendedEndTime;
+}
 function getActiveCueEndTime(video) {
     let bestMatch = null;
     for (const track of Array.from(video.textTracks)) {
@@ -296,6 +413,7 @@ function getActiveCueEndTime(video) {
         const activeCues = track.activeCues;
         if (!activeCues || activeCues.length === 0)
             continue;
+        const activeGroups = [];
         for (let i = 0; i < activeCues.length; i++) {
             const cue = activeCues[i];
             if (typeof cue.startTime !== 'number' || typeof cue.endTime !== 'number')
@@ -304,14 +422,46 @@ function getActiveCueEndTime(video) {
                 continue;
             if (video.currentTime < cue.startTime || video.currentTime >= cue.endTime)
                 continue;
+            const cueText = typeof cue.text === 'string' && typeof normalizeCueTextForTimeline === 'function'
+                ? normalizeCueTextForTimeline(cue.text)
+                : '';
+            const existingGroup = activeGroups.find(g => Math.abs(g.startTime - cue.startTime) <= 0.001);
+            if (existingGroup) {
+                if (cue.endTime > existingGroup.endTime) {
+                    existingGroup.endTime = cue.endTime;
+                }
+                if (cueText && !existingGroup.seenLineKeys.has(cueText.toLowerCase())) {
+                    existingGroup.seenLineKeys.add(cueText.toLowerCase());
+                    existingGroup.lines.push(cueText);
+                    existingGroup.text = existingGroup.lines.join(' ');
+                }
+            }
+            else {
+                activeGroups.push({
+                    startTime: cue.startTime,
+                    endTime: cue.endTime,
+                    text: cueText,
+                    lines: cueText ? [cueText] : [],
+                    seenLineKeys: new Set(cueText ? [cueText.toLowerCase()] : []),
+                    track,
+                });
+            }
+        }
+        for (const group of activeGroups) {
             if (!bestMatch ||
-                cue.startTime > bestMatch.startTime ||
-                (cue.startTime === bestMatch.startTime && cue.endTime > bestMatch.endTime)) {
-                bestMatch = { startTime: cue.startTime, endTime: cue.endTime };
+                group.startTime > bestMatch.startTime ||
+                (group.startTime === bestMatch.startTime && group.endTime > bestMatch.endTime)) {
+                bestMatch = group;
             }
         }
     }
-    return bestMatch ? bestMatch.endTime : null;
+    if (!bestMatch) {
+        return null;
+    }
+    if (bestMatch.text && typeof extendContiguousCueEndTime === 'function') {
+        return extendContiguousCueEndTime(bestMatch.track, bestMatch.startTime, bestMatch.endTime, bestMatch.text);
+    }
+    return bestMatch.endTime;
 }
 function scheduleAutoPauseLookupRetry() {
     if (_autoPauseLookupRetryCount >= AUTO_PAUSE_LOOKUP_RETRY_LIMIT) {

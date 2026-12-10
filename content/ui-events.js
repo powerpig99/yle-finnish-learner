@@ -346,6 +346,12 @@ document.addEventListener('yleSourceLanguageDetected', (e) => {
     const previousLanguage = detectedSourceLanguage;
     detectedSourceLanguage = language ?? null;
     ControlIntegration.setSourceLanguage(detectedSourceLanguage);
+    if (previousLanguage &&
+        detectedSourceLanguage &&
+        previousLanguage !== detectedSourceLanguage &&
+        typeof clearNavigationSubtitleCache === 'function') {
+        clearNavigationSubtitleCache();
+    }
     if (previousLanguage !== detectedSourceLanguage && extensionEnabled) {
         const originalSubtitlesWrapper = getNativeSubtitlesWrapper();
         if (originalSubtitlesWrapper && dualSubEnabled) {
